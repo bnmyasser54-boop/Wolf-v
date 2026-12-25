@@ -203,6 +203,7 @@ pub enum WidgetAction {
     TogglePrayerTimes,
     SetPrayerCountdownMode(&'static str),
     TogglePrayerPillSeconds,
+    TogglePrayerThemeColor,
     TogglePrayerPanelCountdown,
     TogglePrayerReminders,
     AddPrayerReminder(u32),
@@ -1787,12 +1788,41 @@ impl UiState {
         }
     }
 
-    /// True when the pill countdown is live: it shows seconds and redraws every second.
+    /// True when a pill countdown with `secs_left` shows seconds: only under one hour
+    /// ("59m 12s", then "45s"). An hour or more away it is just "7h 39m".
+    fn prayer_pill_shows_seconds(&self, secs_left: i64) -> bool {
+        self.config.prayer_pill_seconds && secs_left < 3_600
+    }
+
+    /// True when the pill countdown is live: it is under an hour away (so it shows seconds)
+    /// and needs a 1 Hz redraw. An hour or more away it only shows "7h 39m" (per-minute).
     fn prayer_pill_live(&self) -> bool {
-        self.config.prayer_pill_seconds
-            && !self.is_lyric_pill_active()
-            && !self.is_edge_tucked()
-            && self.prayer_pill_countdown_active()
+        if self.is_lyric_pill_active()
+            || self.is_edge_tucked()
+            || !self.prayer_pill_countdown_active()
+        {
+            return false;
+        }
+        let now = crate::prayer::now_unix();
+        let (_, at) = crate::prayer::next_prayer(now);
+        self.prayer_pill_shows_seconds(at - now)
+    }
+
+    /// Accent for the prayer chip and the Prayer page: follows the playing song's album-art
+    /// tint when "Prayer Color Follows Song" is on (same rule as the Now Playing panel).
+    fn prayer_accent(&self, base: Rgba) -> Rgba {
+        if self.config.prayer_follow_theme
+            && self.config.ambient_glow
+            && self.media.has_session
+            && self.config.zodiac.is_none()
+        {
+            self.art
+                .as_ref()
+                .map(|a| vibrant_art_accent(a.tint))
+                .unwrap_or(base)
+        } else {
+            base
+        }
     }
 
     /// True when something on screen needs a 1 Hz redraw: the open Prayer page countdown,
@@ -3190,6 +3220,10 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 WidgetAction::TogglePrayerPillSeconds => {
                     self.config.prayer_pill_seconds = !self.config.prayer_pill_seconds;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::TogglePrayerThemeColor => {
+                    self.config.prayer_follow_theme = !self.config.prayer_follow_theme;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::TogglePrayerReminders => {
@@ -4694,11 +4728,13 @@ WidgetAction::SelectSearchTab(tab) => {
             let secs = (at - now_unix).max(0);
             if self.prayer_pill_countdown_active() {
                 let lang = Lang::from_code(&self.config.language);
-                if self.config.prayer_pill_seconds {
+                // Under an hour (and Live Seconds on): "59m 12s" then "45s".
+                // An hour or more: "7h 39m" only, so it never ticks every second that early.
+                if self.prayer_pill_shows_seconds(secs) {
                     let tmpl = if lang == Lang::Vi {
-                        "Maghrib sau 17h 59m 59s"
+                        "Maghrib sau 59m 59s"
                     } else {
-                        "Maghrib in 17h 59m 59s"
+                        "Maghrib in 59m 59s"
                     };
                     (
                         Some(i18n::prayer_countdown_text_secs(lang, prayer.name(), secs)),
@@ -5486,13 +5522,15 @@ WidgetAction::SelectSearchTab(tab) => {
             if let Some(ref prayer) = m.prayer_str {
                 let bh = (18.0 * s).min(pill_h - 8.0).max(14.0).round();
                 let by = (locked_mid_y - bh * 0.5).round();
+                // The prayer chip wears the theme color (the playing song's tint when enabled).
+                let pa = self.prayer_accent(accent);
                 r.fill_rounded_rect(
                     rx,
                     by,
                     m.prayer_w,
                     bh,
                     bh * 0.5,
-                    Rgba::new(accent.r, accent.g, accent.b, 0.18 * idle_alpha),
+                    Rgba::new(pa.r, pa.g, pa.b, 0.18 * idle_alpha),
                 );
                 r.draw_rounded_rect(
                     rx,
@@ -5501,7 +5539,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     bh,
                     bh * 0.5,
                     1.0,
-                    Rgba::new(accent.r, accent.g, accent.b, 0.42 * idle_alpha),
+                    Rgba::new(pa.r, pa.g, pa.b, 0.42 * idle_alpha),
                 );
                 r.draw_text(
                     prayer,
@@ -7752,6 +7790,8 @@ WidgetAction::SelectSearchTab(tab) => {
         }
 
         if self.expanded_panel == ExpandedPanel::Prayer {
+            // The whole prayer page follows the theme color (the playing song's tint when enabled).
+            let accent = self.prayer_accent(accent);
             let hdr_txt = format!(
                 "{} · {}",
                 tr.prayer_title.to_uppercase(),
@@ -12628,6 +12668,25 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
+                let prayer_theme = self.config.prayer_follow_theme;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.prayer_theme_title,
+                    tr.prayer_theme_sub,
+                    prayer_theme,
+                    WidgetAction::TogglePrayerThemeColor,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let prayer_rem = self.config.prayer_reminders_enabled;
                 y = self.draw_toggle_row(
                     r,
@@ -15955,9 +16014,17 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "prayer countdown seconds live pill giay truc tiep",
     },
     SettingsCatalogItem {
-        id: "prayer_reminders",
+        id: "prayer_theme",
         tab: StudioTab::Island,
         scroll_y: 2322.0,
+        title: |t| t.prayer_theme_title,
+        subtitle: |t| t.prayer_theme_sub,
+        keywords: "prayer color theme song album art accent mau theo bai hat",
+    },
+    SettingsCatalogItem {
+        id: "prayer_reminders",
+        tab: StudioTab::Island,
+        scroll_y: 2378.0,
         title: |t| t.prayer_rem_title,
         subtitle: |t| t.prayer_rem_sub,
         keywords: "prayer reminder alert before adhan nhac nho canh bao",
@@ -15965,7 +16032,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_reminder_offsets",
         tab: StudioTab::Island,
-        scroll_y: 2378.0,
+        scroll_y: 2434.0,
         title: |t| t.prayer_add_title,
         subtitle: |t| t.prayer_add_sub,
         keywords: "prayer reminder minutes offsets multiple nhac nho phut",
@@ -15973,7 +16040,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_panel_countdown",
         tab: StudioTab::Island,
-        scroll_y: 2448.0,
+        scroll_y: 2504.0,
         title: |t| t.prayer_panel_cd_title,
         subtitle: |t| t.prayer_panel_cd_sub,
         keywords: "prayer page countdown big live dem nguoc trang cau nguyen",
@@ -15981,7 +16048,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "reset",
         tab: StudioTab::Island,
-        scroll_y: 2506.0,
+        scroll_y: 2562.0,
         title: |t| t.reset_title,
         subtitle: |t| t.reset_sub,
         keywords: "reset default restore khoi phuc mac dinh dat lai",
@@ -16324,19 +16391,31 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_pill_ticks_its_live_countdown_every_second() {
+    fn pill_countdown_shows_seconds_only_under_an_hour() {
+        let mut ui = make_test_ui(AppConfig::default());
+        // Hours away: "7h 39m" only, no seconds and no 1 Hz redraw.
+        assert!(!ui.prayer_pill_shows_seconds(7 * 3600 + 39 * 60));
+        assert!(!ui.prayer_pill_shows_seconds(3_600));
+        // Under an hour: "59m 12s", and "45s" in the last minute.
+        assert!(ui.prayer_pill_shows_seconds(3_599));
+        assert!(ui.prayer_pill_shows_seconds(59 * 60 + 12));
+        assert!(ui.prayer_pill_shows_seconds(45));
+        // "Live Seconds on Pill" off: never seconds.
+        ui.config.prayer_pill_seconds = false;
+        assert!(!ui.prayer_pill_shows_seconds(45));
+    }
+
+    #[test]
+    fn collapsed_pill_does_not_arm_a_1hz_wake_when_seconds_are_off() {
         let mut ui = make_test_ui(AppConfig::default());
         assert!(!ui.expanded);
         ui.config.prayer_reminders_enabled = false;
-        let _ = ui.tick(0.016);
-        let us = ui
-            .next_deadline_us()
-            .expect("the live pill countdown arms a 1 Hz wake");
-        assert!(us <= 1_000_000, "expected a wake within one second, got {us}us");
-        // Minutes-only countdown: no 1 Hz wake.
         ui.config.prayer_pill_seconds = false;
         let _ = ui.tick(0.016);
-        assert!(ui.next_deadline_us().is_none());
+        assert!(
+            ui.next_deadline_us().is_none(),
+            "minutes-only pill countdown must not wake every second"
+        );
         // Countdown off: no 1 Hz wake either.
         ui.config.prayer_pill_seconds = true;
         ui.config.prayer_countdown_mode = "off".to_string();

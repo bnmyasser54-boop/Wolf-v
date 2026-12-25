@@ -212,6 +212,8 @@ pub struct Strings {
     pub prayer_cd_off: &'static str,
     pub prayer_pill_secs_title: &'static str,
     pub prayer_pill_secs_sub: &'static str,
+    pub prayer_theme_title: &'static str,
+    pub prayer_theme_sub: &'static str,
     pub prayer_panel_cd_title: &'static str,
     pub prayer_panel_cd_sub: &'static str,
     pub web_browse_title: &'static str,
@@ -476,7 +478,9 @@ const EN: Strings = Strings {
     prayer_cd_before: "Before prayer",
     prayer_cd_off: "Off",
     prayer_pill_secs_title: "Live Seconds on Pill",
-    prayer_pill_secs_sub: "Count down every second on the compact pill (off: minutes only)",
+    prayer_pill_secs_sub: "Seconds under 1 hour: 59m 12s, then 45s (off: minutes only)",
+    prayer_theme_title: "Prayer Color Follows Song",
+    prayer_theme_sub: "Tint the prayer chip & page with the playing song's color, like Now Playing",
     prayer_panel_cd_title: "Prayer Page Countdown",
     prayer_panel_cd_sub: "Big live countdown in the Prayer Times page",
     web_browse_title: "Web Browsing Mode",
@@ -738,7 +742,9 @@ const VI: Strings = Strings {
     prayer_cd_before: "Trước giờ cầu nguyện",
     prayer_cd_off: "Tắt",
     prayer_pill_secs_title: "Giây trực tiếp trên thanh",
-    prayer_pill_secs_sub: "Đếm ngược từng giây trên thanh thu gọn (tắt: chỉ phút)",
+    prayer_pill_secs_sub: "Hiện giây khi còn dưới 1 giờ: 59m 12s, rồi 45s (tắt: chỉ phút)",
+    prayer_theme_title: "Màu cầu nguyện theo bài hát",
+    prayer_theme_sub: "Lấy màu từ bài đang phát cho chip và trang cầu nguyện, như bảng Đang phát",
     prayer_panel_cd_title: "Đếm ngược trong trang cầu nguyện",
     prayer_panel_cd_sub: "Đồng hồ đếm ngược lớn trong trang Giờ cầu nguyện",
     web_browse_title: "Chế độ lướt web",
@@ -1089,8 +1095,13 @@ mod tests {
         assert_eq!(prayer_countdown_text(Lang::Vi, "Fajr", 20), "Fajr bây giờ");
         assert_eq!(
             prayer_countdown_text_secs(Lang::En, "Fajr", 7 * 3600 + 39 * 60 + 12),
-            "Fajr in 7h 39m 12s"
+            "Fajr in 7h 39m"
         );
+        assert_eq!(
+            prayer_countdown_text_secs(Lang::En, "Fajr", 59 * 60 + 12),
+            "Fajr in 59m 12s"
+        );
+        assert_eq!(prayer_countdown_text_secs(Lang::En, "Fajr", 45), "Fajr in 45s");
         assert_eq!(prayer_countdown_text_secs(Lang::En, "Fajr", 0), "Fajr now");
         assert_eq!(prayer_hud_text(Lang::En, "Fajr", 15), "Fajr in 15 min");
         assert_eq!(prayer_hud_text(Lang::En, "Fajr", 0), "Fajr time now");

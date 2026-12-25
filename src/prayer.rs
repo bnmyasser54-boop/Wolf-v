@@ -368,12 +368,13 @@ pub fn format_hms(secs: i64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
 }
 
-/// "7h 39m 12s" / "39m 12s" / "12s" — the live countdown shown on the compact pill.
+/// Compact-pill countdown that drops the seconds while the prayer is an hour or more away:
+/// "7h 39m" (>= 1 hour) → "59m 12s" (< 1 hour) → "45s" (< 1 minute).
 pub fn format_countdown_seconds(secs: i64) -> String {
     let s = secs.max(0);
     let (h, m, sec) = (s / 3_600, (s % 3_600) / 60, s % 60);
     if h > 0 {
-        format!("{h}h {m:02}m {sec:02}s")
+        format!("{h}h {m:02}m")
     } else if m > 0 {
         format!("{m}m {sec:02}s")
     } else {
@@ -531,7 +532,10 @@ mod tests {
         assert_eq!(format_hms(7 * 3600 + 56 * 60 + 38), "07:56:38");
         assert_eq!(format_hms(0), "00:00:00");
         assert_eq!(format_hms(-5), "00:00:00");
-        assert_eq!(format_countdown_seconds(7 * 3600 + 39 * 60 + 12), "7h 39m 12s");
+        // Hours away: no seconds. Under an hour: minutes + seconds. Last minute: seconds only.
+        assert_eq!(format_countdown_seconds(7 * 3600 + 39 * 60 + 12), "7h 39m");
+        assert_eq!(format_countdown_seconds(3600), "1h 00m");
+        assert_eq!(format_countdown_seconds(3599), "59m 59s");
         assert_eq!(format_countdown_seconds(39 * 60 + 5), "39m 05s");
         assert_eq!(format_countdown_seconds(42), "42s");
         assert_eq!(format_countdown_seconds(0), "0s");
