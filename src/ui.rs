@@ -201,6 +201,8 @@ pub enum WidgetAction {
     RefreshWeather,
     ToggleWeatherFahrenheit,
     TogglePrayerTimes,
+    SetPrayerCountdownMode(&'static str),
+    TogglePrayerPanelCountdown,
     TogglePrayerReminders,
     AddPrayerReminder(u32),
     RemovePrayerReminder(usize),
@@ -509,6 +511,8 @@ pub struct UiState {
     pub weather: crate::widgets::WeatherInfo,
     /// Last UTC unix second the Cairo prayer reminders were checked up to.
     pub prayer_last_check_unix: i64,
+    /// Last UTC unix second drawn by the Prayer page countdown (1 Hz redraw while open).
+    prayer_second_unix: i64,
     pub control_center: crate::control_center::ControlCenterState,
     cc_last_refresh: Option<Instant>,
     cc_brightness_hold_until: Option<Instant>,
@@ -702,6 +706,7 @@ impl UiState {
             playlist: crate::search::PlaylistState::default(),
             weather: crate::widgets::WeatherInfo::default(),
             prayer_last_check_unix: crate::prayer::now_unix(),
+            prayer_second_unix: 0,
             control_center: crate::control_center::ControlCenterState::default(),
             cc_last_refresh: None,
             cc_brightness_hold_until: None,
@@ -1780,6 +1785,14 @@ impl UiState {
         consider(self.idle_trim_at);
         consider(self.search_debounce_at);
 
+        // The open Prayer page ticks its live countdown every second.
+        if self.expanded
+            && self.expanded_panel == ExpandedPanel::Prayer
+            && self.config.prayer_panel_countdown
+        {
+            consider(Some(now + std::time::Duration::from_secs(1)));
+        }
+
         // Wake exactly when the next Cairo prayer reminder is due (0% CPU sleep in between).
         if self.config.prayer_reminders_enabled {
             let now_unix = crate::prayer::now_unix();
@@ -2086,6 +2099,18 @@ impl UiState {
                 }
             }
             self.prayer_last_check_unix = prayer_now_unix;
+        }
+
+        // Live second-by-second countdown on the open Prayer page (1 Hz, only while it is open).
+        if self.expanded
+            && self.expanded_panel == ExpandedPanel::Prayer
+            && self.config.prayer_panel_countdown
+        {
+            let sec = crate::prayer::now_unix();
+            if sec != self.prayer_second_unix {
+                self.prayer_second_unix = sec;
+                self.dirty = true;
+            }
         }
 
         // Notification banner auto-dismiss (pauses while hovered so user can read/click!)
@@ -3103,6 +3128,17 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.show_prayer_times = !self.config.show_prayer_times;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::SetPrayerCountdownMode(mode) => {
+                    self.config.prayer_countdown_mode = match mode {
+                        "before" | "off" => mode.to_string(),
+                        _ => "always".to_string(),
+                    };
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::TogglePrayerPanelCountdown => {
+                    self.config.prayer_panel_countdown = !self.config.prayer_panel_countdown;
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::TogglePrayerReminders => {
                     self.config.prayer_reminders_enabled = !self.config.prayer_reminders_enabled;
                     effects.push(UiEffect::SaveConfig);
@@ -3976,6 +4012,8 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.config.show_clock.hash(&mut h);
                 self.config.clock_24h.hash(&mut h);
                 self.config.show_prayer_times.hash(&mut h);
+                self.config.prayer_countdown_mode.hash(&mut h);
+                self.config.prayer_reminders.hash(&mut h);
                 self.config.show_sys_stats.hash(&mut h);
                 self.config.telemetry_cpu_pct.hash(&mut h);
                 self.config.telemetry_cpu_temp.hash(&mut h);
@@ -4587,31 +4625,63 @@ WidgetAction::SelectSearchTab(tab) => {
             })
             .unwrap_or(0.0);
 
-        // Next Cairo prayer chip: "Maghrib 17:06" (updates on the minute, like the clock).
-        let prayer_str = if self.config.show_prayer_times {
-            let (prayer, at) = crate::prayer::next_prayer(crate::prayer::now_unix());
-            Some(format!(
-                "{} {}",
-                prayer.name(),
-                crate::prayer::format_hm(
-                    crate::prayer::cairo_minute_of_day(at),
-                    self.config.clock_24h
+        // Next Cairo prayer chip: "Maghrib 17:06", or the live countdown "Maghrib in 1h 24m"
+        // depending on the Pill Countdown setting (always / only before prayer / off).
+        let (prayer_str, prayer_tmpl) = if self.config.show_prayer_times {
+            let now_unix = crate::prayer::now_unix();
+            let (prayer, at) = crate::prayer::next_prayer(now_unix);
+            let secs = (at - now_unix).max(0);
+            let lead_secs = self
+                .config
+                .prayer_reminders
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(60) as i64
+                * 60;
+            let countdown = match self.config.prayer_countdown_mode.as_str() {
+                "always" => true,
+                "before" => secs <= lead_secs,
+                _ => false,
+            };
+            if countdown {
+                let lang = Lang::from_code(&self.config.language);
+                let tmpl = if lang == Lang::Vi {
+                    "Maghrib sau 17h 54m"
+                } else {
+                    "Maghrib in 17h 54m"
+                };
+                (
+                    Some(i18n::prayer_countdown_text(lang, prayer.name(), secs)),
+                    tmpl,
                 )
-            ))
-        } else {
-            None
-        };
-        let prayer_w = prayer_str
-            .as_ref()
-            .map(|t| {
+            } else {
                 let tmpl = if self.config.clock_24h {
                     "Maghrib 88:88"
                 } else {
                     "Maghrib 12:88 PM"
                 };
+                (
+                    Some(format!(
+                        "{} {}",
+                        prayer.name(),
+                        crate::prayer::format_hm(
+                            crate::prayer::cairo_minute_of_day(at),
+                            self.config.clock_24h
+                        )
+                    )),
+                    tmpl,
+                )
+            }
+        } else {
+            (None, "")
+        };
+        let prayer_w = prayer_str
+            .as_ref()
+            .map(|t| {
                 let w = r
                     .measure_text_width(t, &family, 12.0 * fscale, 600)
-                    .max(r.measure_text_width(tmpl, &family, 12.0 * fscale, 600));
+                    .max(r.measure_text_width(prayer_tmpl, &family, 12.0 * fscale, 600));
                 (w + 16.0 * s).ceil()
             })
             .unwrap_or(0.0);
@@ -7622,7 +7692,6 @@ WidgetAction::SelectSearchTab(tab) => {
         }
 
         if self.expanded_panel == ExpandedPanel::Prayer {
-            let lang = Lang::from_code(&self.config.language);
             let hdr_txt = format!(
                 "{} · {}",
                 tr.prayer_title.to_uppercase(),
@@ -7645,26 +7714,6 @@ WidgetAction::SelectSearchTab(tab) => {
                 crisp,
             );
 
-            // Right of the header: countdown to the next Cairo prayer.
-            let now_unix = crate::prayer::now_unix();
-            let (next_prayer, next_at) = crate::prayer::next_prayer(now_unix);
-            let cd_txt =
-                i18n::prayer_countdown_text(lang, next_prayer.name(), next_at - now_unix);
-            let cd_w = (cw - (art_x - cx) - hdr_w - pad_r - 14.0).max(70.0);
-            r.draw_text(
-                &cd_txt,
-                cx + cw - pad_r - cd_w,
-                hdr_y,
-                cd_w,
-                hdr_h,
-                family,
-                11.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.90),
-                TextAlign::Right,
-                crisp,
-            );
-
             let panel_x = cx + pad_x;
             let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
@@ -7679,77 +7728,166 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.config.specular_intensity,
             );
 
+            let now_unix = crate::prayer::now_unix();
+            let (next_prayer, next_at) = crate::prayer::next_prayer(now_unix);
+            let secs_left = (next_at - now_unix).max(0);
             let (py, pm, pd) = crate::prayer::cairo_date(now_unix);
             let times = crate::prayer::times_for_date(py, pm, pd);
             let now_min = crate::prayer::cairo_minute_of_day(now_unix);
+
             let pad_in = 12.0 * s;
-            let rows_top = panel_y + 6.0 * s;
-            let row_h = ((panel_h - 12.0 * s) / 6.0).max(16.0);
+            let x0 = panel_x + pad_in;
+            let w0 = (panel_w - pad_in * 2.0).max(80.0);
+
+            // --- Next prayer: name, live countdown, and the prayer's own time ---
+            r.draw_text(
+                &tr.prayer_next_label.to_uppercase(),
+                x0,
+                panel_y + 7.0 * s,
+                w0 * 0.62,
+                13.0,
+                family,
+                9.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.55),
+                TextAlign::Left,
+                crisp,
+            );
+            r.draw_text(
+                next_prayer.name(),
+                x0,
+                panel_y + 20.0 * s,
+                w0 * 0.62,
+                22.0,
+                family,
+                17.0 * fscale * s,
+                700,
+                accent,
+                TextAlign::Left,
+                crisp,
+            );
+            if self.config.prayer_panel_countdown {
+                let cd_txt = crate::prayer::format_hms(secs_left);
+                r.draw_text(
+                    &cd_txt,
+                    x0,
+                    panel_y + 43.0 * s,
+                    w0 * 0.62,
+                    30.0,
+                    family,
+                    25.0 * fscale * s,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+            // Right side: the next prayer's clock time ("tomorrow" when it is tomorrow's Fajr).
+            let next_time = crate::prayer::format_hm(
+                crate::prayer::cairo_minute_of_day(next_at),
+                self.config.clock_24h,
+            );
+            let nx_w = (w0 * 0.34).max(72.0);
+            r.draw_text(
+                &next_time,
+                x0 + w0 - nx_w,
+                panel_y + 22.0 * s,
+                nx_w,
+                26.0,
+                family,
+                18.0 * fscale * s,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                TextAlign::Right,
+                crisp,
+            );
+            if crate::prayer::cairo_date(next_at) != (py, pm, pd) {
+                r.draw_text(
+                    tr.prayer_tomorrow,
+                    x0 + w0 - nx_w,
+                    panel_y + 48.0 * s,
+                    nx_w,
+                    14.0,
+                    family,
+                    9.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.55),
+                    TextAlign::Right,
+                    crisp,
+                );
+            }
+
+            // --- Every time on one timeline, with the next prayer highlighted ---
+            let tl_top = panel_y + 82.0 * s;
+            let tl_bottom = panel_y + panel_h - 6.0 * s;
+            let tl_h = 48.0;
+            let tl_y = tl_top + ((tl_bottom - tl_top - tl_h) * 0.5).max(0.0);
+            let col_w = w0 / 6.0;
+            let dot_y = tl_y + 7.0;
+            r.draw_line(
+                x0 + col_w * 0.5,
+                dot_y,
+                x0 + w0 - col_w * 0.5,
+                dot_y,
+                1.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.20),
+            );
             for prayer in crate::prayer::ALL {
                 let idx = prayer.index();
-                let row_y = rows_top + idx as f32 * row_h;
+                let col_x = x0 + col_w * idx as f32;
+                let pcx = col_x + col_w * 0.5;
                 let is_next = prayer == next_prayer;
                 let passed = times[idx] <= now_min;
                 if is_next {
-                    r.fill_rounded_rect(
-                        panel_x + pad_in * 0.5,
-                        row_y,
-                        panel_w - pad_in,
-                        (row_h - 2.0).max(12.0),
-                        row_h * 0.32,
-                        Rgba::new(accent.r, accent.g, accent.b, 0.22),
-                    );
-                    r.draw_rounded_rect(
-                        panel_x + pad_in * 0.5,
-                        row_y,
-                        panel_w - pad_in,
-                        (row_h - 2.0).max(12.0),
-                        row_h * 0.32,
-                        1.0,
-                        accent.with_alpha(0.55),
-                    );
-                }
-                let (name_col, time_col) = if is_next {
-                    (
-                        Rgba::new(1.0, 1.0, 1.0, 0.98),
-                        accent.with_alpha(0.98),
-                    )
-                } else if passed {
-                    (
-                        Rgba::new(1.0, 1.0, 1.0, 0.42),
-                        Rgba::new(1.0, 1.0, 1.0, 0.42),
-                    )
+                    r.fill_circle(pcx, dot_y, 7.5, accent.with_alpha(0.22));
+                    r.fill_circle(pcx, dot_y, 4.6, accent);
                 } else {
-                    (
-                        Rgba::new(1.0, 1.0, 1.0, 0.88),
-                        Rgba::new(1.0, 1.0, 1.0, 0.88),
-                    )
-                };
+                    let dot_col = if prayer == crate::prayer::Prayer::Sunrise {
+                        Rgba::new(1.0, 1.0, 1.0, 0.50)
+                    } else if passed {
+                        Rgba::new(1.0, 1.0, 1.0, 0.34)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.80)
+                    };
+                    r.fill_circle(pcx, dot_y, 3.4, dot_col);
+                }
                 r.draw_text(
                     prayer.name(),
-                    panel_x + pad_in + 2.0,
-                    row_y,
-                    (panel_w * 0.5).max(80.0),
-                    row_h,
+                    col_x,
+                    tl_y + 14.0,
+                    col_w,
+                    14.0,
                     family,
-                    12.0 * fscale,
+                    9.5 * fscale,
                     if is_next { 700 } else { 600 },
-                    name_col,
-                    TextAlign::Left,
+                    if is_next {
+                        accent
+                    } else if passed {
+                        Rgba::new(1.0, 1.0, 1.0, 0.42)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.72)
+                    },
+                    TextAlign::Center,
                     crisp,
                 );
                 let time_txt = crate::prayer::format_hm(times[idx], self.config.clock_24h);
                 r.draw_text(
                     &time_txt,
-                    panel_x + panel_w - pad_in - 84.0,
-                    row_y,
-                    82.0,
-                    row_h,
+                    col_x,
+                    tl_y + 28.0,
+                    col_w,
+                    18.0,
                     family,
-                    12.5 * fscale,
+                    11.0 * fscale,
                     if is_next { 700 } else { 600 },
-                    time_col,
-                    TextAlign::Right,
+                    if is_next {
+                        Rgba::new(1.0, 1.0, 1.0, 0.98)
+                    } else if passed {
+                        Rgba::new(1.0, 1.0, 1.0, 0.45)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.85)
+                    },
+                    TextAlign::Center,
                     crisp,
                 );
             }
@@ -12376,6 +12514,41 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
+                // Countdown on the compact pill: always / only from the earliest reminder / off.
+                let cd_mode = self.config.prayer_countdown_mode.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.prayer_countdown_title,
+                    tr.prayer_countdown_sub,
+                    &[
+                        (
+                            tr.prayer_cd_always,
+                            cd_mode == "always",
+                            WidgetAction::SetPrayerCountdownMode("always"),
+                        ),
+                        (
+                            tr.prayer_cd_before,
+                            cd_mode == "before",
+                            WidgetAction::SetPrayerCountdownMode("before"),
+                        ),
+                        (
+                            tr.prayer_cd_off,
+                            cd_mode == "off",
+                            WidgetAction::SetPrayerCountdownMode("off"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let prayer_rem = self.config.prayer_reminders_enabled;
                 y = self.draw_toggle_row(
                     r,
@@ -12546,6 +12719,25 @@ WidgetAction::SelectSearchTab(tab) => {
                     }
                     y += card_h + 8.0;
                 }
+
+                let panel_cd = self.config.prayer_panel_countdown;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.prayer_panel_cd_title,
+                    tr.prayer_panel_cd_sub,
+                    panel_cd,
+                    WidgetAction::TogglePrayerPanelCountdown,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
 
                 // Reset row
                 let rrow_h = 46.0;
@@ -15668,9 +15860,17 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "prayer times cairo egypt fajr dhuhr asr maghrib isha salat gio cau nguyen",
     },
     SettingsCatalogItem {
-        id: "prayer_reminders",
+        id: "prayer_countdown",
         tab: StudioTab::Island,
         scroll_y: 2210.0,
+        title: |t| t.prayer_countdown_title,
+        subtitle: |t| t.prayer_countdown_sub,
+        keywords: "prayer countdown adhan time left always before off dem nguoc con lai",
+    },
+    SettingsCatalogItem {
+        id: "prayer_reminders",
+        tab: StudioTab::Island,
+        scroll_y: 2266.0,
         title: |t| t.prayer_rem_title,
         subtitle: |t| t.prayer_rem_sub,
         keywords: "prayer reminder alert before adhan nhac nho canh bao",
@@ -15678,15 +15878,23 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_reminder_offsets",
         tab: StudioTab::Island,
-        scroll_y: 2266.0,
+        scroll_y: 2322.0,
         title: |t| t.prayer_add_title,
         subtitle: |t| t.prayer_add_sub,
         keywords: "prayer reminder minutes offsets multiple nhac nho phut",
     },
     SettingsCatalogItem {
+        id: "prayer_panel_countdown",
+        tab: StudioTab::Island,
+        scroll_y: 2392.0,
+        title: |t| t.prayer_panel_cd_title,
+        subtitle: |t| t.prayer_panel_cd_sub,
+        keywords: "prayer page countdown big live dem nguoc trang cau nguyen",
+    },
+    SettingsCatalogItem {
         id: "reset",
         tab: StudioTab::Island,
-        scroll_y: 2411.0,
+        scroll_y: 2450.0,
         title: |t| t.reset_title,
         subtitle: |t| t.reset_sub,
         keywords: "reset default restore khoi phuc mac dinh dat lai",
@@ -15991,6 +16199,40 @@ mod tests {
         assert!(!ui.config.show_prayer_times);
         let _ = click_action(&mut ui, WidgetAction::TogglePrayerReminders);
         assert!(!ui.config.prayer_reminders_enabled);
+    }
+
+    #[test]
+    fn prayer_countdown_settings_switch_modes_and_page_toggle() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert_eq!(ui.config.prayer_countdown_mode, "always");
+        let _ = click_action(&mut ui, WidgetAction::SetPrayerCountdownMode("before"));
+        assert_eq!(ui.config.prayer_countdown_mode, "before");
+        let _ = click_action(&mut ui, WidgetAction::SetPrayerCountdownMode("off"));
+        assert_eq!(ui.config.prayer_countdown_mode, "off");
+        // Unknown values fall back to the always-on countdown.
+        let _ = click_action(&mut ui, WidgetAction::SetPrayerCountdownMode("bogus"));
+        assert_eq!(ui.config.prayer_countdown_mode, "always");
+
+        assert!(ui.config.prayer_panel_countdown);
+        let _ = click_action(&mut ui, WidgetAction::TogglePrayerPanelCountdown);
+        assert!(!ui.config.prayer_panel_countdown);
+    }
+
+    #[test]
+    fn open_prayer_page_arms_a_one_second_countdown_tick() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Prayer;
+        let us = ui
+            .next_deadline_us()
+            .expect("the open Prayer page ticks its countdown every second");
+        assert!(us <= 1_000_000, "expected a 1s tick, got {us}us");
+        ui.config.prayer_panel_countdown = false;
+        ui.config.prayer_reminders_enabled = false;
+        assert!(
+            ui.next_deadline_us().is_none(),
+            "no 1 Hz tick when the page countdown and reminders are off"
+        );
     }
 
     #[test]

@@ -352,6 +352,12 @@ pub fn format_hm(minute_of_day: u32, is_24h: bool) -> String {
     }
 }
 
+/// "07:56:38" for a positive duration in seconds (live countdown on the Prayer page).
+pub fn format_hms(secs: i64) -> String {
+    let s = secs.max(0);
+    format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
+}
+
 /// "45m" or "1h 24m" for a positive duration in seconds.
 pub fn format_countdown(secs: i64) -> String {
     let mins = (secs.max(0) + 30) / 60;
@@ -499,8 +505,15 @@ mod tests {
         assert_eq!(format_hm(12 * 60, false), "12:00 PM");
         assert_eq!(format_countdown(45 * 60), "45m");
         assert_eq!(format_countdown(84 * 60), "1h 24m");
+        assert_eq!(format_hms(7 * 3600 + 56 * 60 + 38), "07:56:38");
+        assert_eq!(format_hms(0), "00:00:00");
+        assert_eq!(format_hms(-5), "00:00:00");
         assert_eq!(format_lead(0), "At prayer time");
         assert_eq!(format_lead(15), "15 min");
         assert_eq!(format_lead(90), "1h 30m");
+        assert_eq!(format_lead_short(0), "At time");
+        assert_eq!(format_lead_short(15), "15m");
+        assert_eq!(format_lead_short(60), "1h");
+        assert_eq!(format_lead_short(90), "1h 30m");
     }
 }
