@@ -80,6 +80,16 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Current UTC unix second, plus how many milliseconds are left until the next second starts
+/// (1..=1000) — lets a live countdown wake exactly on each second boundary.
+pub fn unix_second_and_remainder_ms() -> (i64, u64) {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    (ms.div_euclid(1_000), (1_000 - ms.rem_euclid(1_000)) as u64)
+}
+
 // ------------------------------------------------------------------ civil dates
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
@@ -358,6 +368,19 @@ pub fn format_hms(secs: i64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
 }
 
+/// "7h 39m 12s" / "39m 12s" / "12s" — the live countdown shown on the compact pill.
+pub fn format_countdown_seconds(secs: i64) -> String {
+    let s = secs.max(0);
+    let (h, m, sec) = (s / 3_600, (s % 3_600) / 60, s % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {sec:02}s")
+    } else if m > 0 {
+        format!("{m}m {sec:02}s")
+    } else {
+        format!("{sec}s")
+    }
+}
+
 /// "45m" or "1h 24m" for a positive duration in seconds.
 pub fn format_countdown(secs: i64) -> String {
     let mins = (secs.max(0) + 30) / 60;
@@ -508,6 +531,11 @@ mod tests {
         assert_eq!(format_hms(7 * 3600 + 56 * 60 + 38), "07:56:38");
         assert_eq!(format_hms(0), "00:00:00");
         assert_eq!(format_hms(-5), "00:00:00");
+        assert_eq!(format_countdown_seconds(7 * 3600 + 39 * 60 + 12), "7h 39m 12s");
+        assert_eq!(format_countdown_seconds(39 * 60 + 5), "39m 05s");
+        assert_eq!(format_countdown_seconds(42), "42s");
+        assert_eq!(format_countdown_seconds(0), "0s");
+        assert_eq!(format_countdown_seconds(-9), "0s");
         assert_eq!(format_lead(0), "At prayer time");
         assert_eq!(format_lead(15), "15 min");
         assert_eq!(format_lead(90), "1h 30m");

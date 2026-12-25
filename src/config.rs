@@ -120,6 +120,7 @@ pub struct AppConfig {
     pub weather_fahrenheit: bool,  // display temperatures in °F instead of °C
     pub show_prayer_times: bool,   // next prayer (Cairo, Egypt) name + time on the compact pill
     pub prayer_countdown_mode: String, // compact-pill countdown: "always" | "before" | "off"
+    pub prayer_pill_seconds: bool, // live seconds on the compact-pill countdown (1 Hz redraw)
     pub prayer_panel_countdown: bool, // big live countdown on the Prayer Times page
     pub prayer_reminders_enabled: bool, // capsule alert before each prayer
     pub prayer_reminders: Vec<u32>, // minutes before each prayer to alert; one entry per alert (0 = at prayer time)
@@ -230,6 +231,7 @@ impl Default for AppConfig {
             weather_fahrenheit: false,
             show_prayer_times: true,
             prayer_countdown_mode: "always".to_string(),
+            prayer_pill_seconds: true,
             prayer_panel_countdown: true,
             prayer_reminders_enabled: true,
             prayer_reminders: vec![15, 5],

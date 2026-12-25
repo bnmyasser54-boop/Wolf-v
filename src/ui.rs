@@ -202,6 +202,7 @@ pub enum WidgetAction {
     ToggleWeatherFahrenheit,
     TogglePrayerTimes,
     SetPrayerCountdownMode(&'static str),
+    TogglePrayerPillSeconds,
     TogglePrayerPanelCountdown,
     TogglePrayerReminders,
     AddPrayerReminder(u32),
@@ -513,6 +514,8 @@ pub struct UiState {
     pub prayer_last_check_unix: i64,
     /// Last UTC unix second drawn by the Prayer page countdown (1 Hz redraw while open).
     prayer_second_unix: i64,
+    /// Instant of the next 1 Hz prayer countdown wake (set by `tick`, read by `next_deadline_us`).
+    prayer_tick_at: Option<Instant>,
     pub control_center: crate::control_center::ControlCenterState,
     cc_last_refresh: Option<Instant>,
     cc_brightness_hold_until: Option<Instant>,
@@ -707,6 +710,7 @@ impl UiState {
             weather: crate::widgets::WeatherInfo::default(),
             prayer_last_check_unix: crate::prayer::now_unix(),
             prayer_second_unix: 0,
+            prayer_tick_at: None,
             control_center: crate::control_center::ControlCenterState::default(),
             cc_last_refresh: None,
             cc_brightness_hold_until: None,
@@ -1756,6 +1760,51 @@ impl UiState {
             || self.focused_field.is_some()
     }
 
+    /// Earliest reminder offset (minutes) configured — the window for the "Before prayer" pill countdown.
+    fn prayer_pill_lead_secs(&self) -> i64 {
+        self.config
+            .prayer_reminders
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(60) as i64
+            * 60
+    }
+
+    /// True when the compact pill shows the countdown (always / inside the reminder window).
+    fn prayer_pill_countdown_active(&self) -> bool {
+        if !self.config.show_prayer_times {
+            return false;
+        }
+        match self.config.prayer_countdown_mode.as_str() {
+            "always" => true,
+            "before" => {
+                let now = crate::prayer::now_unix();
+                let (_, at) = crate::prayer::next_prayer(now);
+                at - now <= self.prayer_pill_lead_secs()
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the pill countdown is live: it shows seconds and redraws every second.
+    fn prayer_pill_live(&self) -> bool {
+        self.config.prayer_pill_seconds
+            && !self.is_lyric_pill_active()
+            && !self.is_edge_tucked()
+            && self.prayer_pill_countdown_active()
+    }
+
+    /// True when something on screen needs a 1 Hz redraw: the open Prayer page countdown,
+    /// or the live seconds countdown on the collapsed pill.
+    fn prayer_second_tick_needed(&self) -> bool {
+        if self.expanded {
+            self.expanded_panel == ExpandedPanel::Prayer && self.config.prayer_panel_countdown
+        } else {
+            self.prayer_pill_live()
+        }
+    }
+
     /// Returns the exact microseconds until the earliest one-shot UI deadline expires so the main loop
     /// can sleep completely in kernel (0 GPU frames, 0% CPU) instead of redrawing static frames!
     pub fn next_deadline_us(&self) -> Option<u64> {
@@ -1785,12 +1834,10 @@ impl UiState {
         consider(self.idle_trim_at);
         consider(self.search_debounce_at);
 
-        // The open Prayer page ticks its live countdown every second.
-        if self.expanded
-            && self.expanded_panel == ExpandedPanel::Prayer
-            && self.config.prayer_panel_countdown
-        {
-            consider(Some(now + std::time::Duration::from_secs(1)));
+        // Live 1 Hz prayer countdown (open Prayer page, or the pill's seconds countdown):
+        // the wake instant is pinned to the next wall-clock second boundary.
+        if self.prayer_second_tick_needed() {
+            consider(self.prayer_tick_at);
         }
 
         // Wake exactly when the next Cairo prayer reminder is due (0% CPU sleep in between).
@@ -2101,16 +2148,18 @@ impl UiState {
             self.prayer_last_check_unix = prayer_now_unix;
         }
 
-        // Live second-by-second countdown on the open Prayer page (1 Hz, only while it is open).
-        if self.expanded
-            && self.expanded_panel == ExpandedPanel::Prayer
-            && self.config.prayer_panel_countdown
-        {
-            let sec = crate::prayer::now_unix();
+        // Live 1 Hz prayer countdown: the open Prayer page (HH:MM:SS) or the compact pill's
+        // seconds. The wake instant is pinned to the next wall-clock second boundary so the
+        // deadline is a real, stable instant the main loop can sleep until.
+        if self.prayer_second_tick_needed() {
+            let (sec, ms_to_next) = crate::prayer::unix_second_and_remainder_ms();
+            self.prayer_tick_at = Some(now + std::time::Duration::from_millis(ms_to_next));
             if sec != self.prayer_second_unix {
                 self.prayer_second_unix = sec;
                 self.dirty = true;
             }
+        } else {
+            self.prayer_tick_at = None;
         }
 
         // Notification banner auto-dismiss (pauses while hovered so user can read/click!)
@@ -3139,6 +3188,10 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.prayer_panel_countdown = !self.config.prayer_panel_countdown;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::TogglePrayerPillSeconds => {
+                    self.config.prayer_pill_seconds = !self.config.prayer_pill_seconds;
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::TogglePrayerReminders => {
                     self.config.prayer_reminders_enabled = !self.config.prayer_reminders_enabled;
                     effects.push(UiEffect::SaveConfig);
@@ -4013,7 +4066,15 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.config.clock_24h.hash(&mut h);
                 self.config.show_prayer_times.hash(&mut h);
                 self.config.prayer_countdown_mode.hash(&mut h);
+                self.config.prayer_pill_seconds.hash(&mut h);
                 self.config.prayer_reminders.hash(&mut h);
+                // A live seconds countdown changes the pill text every second.
+                (if self.prayer_pill_live() {
+                    self.prayer_second_unix
+                } else {
+                    0
+                })
+                .hash(&mut h);
                 self.config.show_sys_stats.hash(&mut h);
                 self.config.telemetry_cpu_pct.hash(&mut h);
                 self.config.telemetry_cpu_temp.hash(&mut h);
@@ -4625,36 +4686,35 @@ WidgetAction::SelectSearchTab(tab) => {
             })
             .unwrap_or(0.0);
 
-        // Next Cairo prayer chip: "Maghrib 17:06", or the live countdown "Maghrib in 1h 24m"
-        // depending on the Pill Countdown setting (always / only before prayer / off).
+        // Next Cairo prayer chip: "Maghrib 17:06", or the countdown "Maghrib in 1h 24m" /
+        // live "Maghrib in 7h 39m 12s" depending on the Pill Countdown settings.
         let (prayer_str, prayer_tmpl) = if self.config.show_prayer_times {
             let now_unix = crate::prayer::now_unix();
             let (prayer, at) = crate::prayer::next_prayer(now_unix);
             let secs = (at - now_unix).max(0);
-            let lead_secs = self
-                .config
-                .prayer_reminders
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(60) as i64
-                * 60;
-            let countdown = match self.config.prayer_countdown_mode.as_str() {
-                "always" => true,
-                "before" => secs <= lead_secs,
-                _ => false,
-            };
-            if countdown {
+            if self.prayer_pill_countdown_active() {
                 let lang = Lang::from_code(&self.config.language);
-                let tmpl = if lang == Lang::Vi {
-                    "Maghrib sau 17h 54m"
+                if self.config.prayer_pill_seconds {
+                    let tmpl = if lang == Lang::Vi {
+                        "Maghrib sau 17h 59m 59s"
+                    } else {
+                        "Maghrib in 17h 59m 59s"
+                    };
+                    (
+                        Some(i18n::prayer_countdown_text_secs(lang, prayer.name(), secs)),
+                        tmpl,
+                    )
                 } else {
-                    "Maghrib in 17h 54m"
-                };
-                (
-                    Some(i18n::prayer_countdown_text(lang, prayer.name(), secs)),
-                    tmpl,
-                )
+                    let tmpl = if lang == Lang::Vi {
+                        "Maghrib sau 17h 54m"
+                    } else {
+                        "Maghrib in 17h 54m"
+                    };
+                    (
+                        Some(i18n::prayer_countdown_text(lang, prayer.name(), secs)),
+                        tmpl,
+                    )
+                }
             } else {
                 let tmpl = if self.config.clock_24h {
                     "Maghrib 88:88"
@@ -12549,6 +12609,25 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
+                let pill_secs = self.config.prayer_pill_seconds;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.prayer_pill_secs_title,
+                    tr.prayer_pill_secs_sub,
+                    pill_secs,
+                    WidgetAction::TogglePrayerPillSeconds,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let prayer_rem = self.config.prayer_reminders_enabled;
                 y = self.draw_toggle_row(
                     r,
@@ -15868,9 +15947,17 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "prayer countdown adhan time left always before off dem nguoc con lai",
     },
     SettingsCatalogItem {
-        id: "prayer_reminders",
+        id: "prayer_pill_seconds",
         tab: StudioTab::Island,
         scroll_y: 2266.0,
+        title: |t| t.prayer_pill_secs_title,
+        subtitle: |t| t.prayer_pill_secs_sub,
+        keywords: "prayer countdown seconds live pill giay truc tiep",
+    },
+    SettingsCatalogItem {
+        id: "prayer_reminders",
+        tab: StudioTab::Island,
+        scroll_y: 2322.0,
         title: |t| t.prayer_rem_title,
         subtitle: |t| t.prayer_rem_sub,
         keywords: "prayer reminder alert before adhan nhac nho canh bao",
@@ -15878,7 +15965,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_reminder_offsets",
         tab: StudioTab::Island,
-        scroll_y: 2322.0,
+        scroll_y: 2378.0,
         title: |t| t.prayer_add_title,
         subtitle: |t| t.prayer_add_sub,
         keywords: "prayer reminder minutes offsets multiple nhac nho phut",
@@ -15886,7 +15973,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_panel_countdown",
         tab: StudioTab::Island,
-        scroll_y: 2392.0,
+        scroll_y: 2448.0,
         title: |t| t.prayer_panel_cd_title,
         subtitle: |t| t.prayer_panel_cd_sub,
         keywords: "prayer page countdown big live dem nguoc trang cau nguyen",
@@ -15894,7 +15981,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "reset",
         tab: StudioTab::Island,
-        scroll_y: 2450.0,
+        scroll_y: 2506.0,
         title: |t| t.reset_title,
         subtitle: |t| t.reset_sub,
         keywords: "reset default restore khoi phuc mac dinh dat lai",
@@ -16219,20 +16306,42 @@ mod tests {
     }
 
     #[test]
-    fn open_prayer_page_arms_a_one_second_countdown_tick() {
+    fn open_prayer_page_ticks_its_countdown_every_second() {
         let mut ui = make_test_ui(AppConfig::default());
         ui.expanded = true;
         ui.expanded_panel = ExpandedPanel::Prayer;
+        ui.config.prayer_reminders_enabled = false;
+        // The first tick arms the wake at the next wall-clock second.
+        let _ = ui.tick(0.016);
         let us = ui
             .next_deadline_us()
-            .expect("the open Prayer page ticks its countdown every second");
-        assert!(us <= 1_000_000, "expected a 1s tick, got {us}us");
+            .expect("the open Prayer page arms a 1 Hz countdown wake");
+        assert!(us <= 1_000_000, "expected a wake within one second, got {us}us");
+        // Turning the page countdown off drops the 1 Hz wake again.
         ui.config.prayer_panel_countdown = false;
+        let _ = ui.tick(0.016);
+        assert!(ui.next_deadline_us().is_none());
+    }
+
+    #[test]
+    fn collapsed_pill_ticks_its_live_countdown_every_second() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert!(!ui.expanded);
         ui.config.prayer_reminders_enabled = false;
-        assert!(
-            ui.next_deadline_us().is_none(),
-            "no 1 Hz tick when the page countdown and reminders are off"
-        );
+        let _ = ui.tick(0.016);
+        let us = ui
+            .next_deadline_us()
+            .expect("the live pill countdown arms a 1 Hz wake");
+        assert!(us <= 1_000_000, "expected a wake within one second, got {us}us");
+        // Minutes-only countdown: no 1 Hz wake.
+        ui.config.prayer_pill_seconds = false;
+        let _ = ui.tick(0.016);
+        assert!(ui.next_deadline_us().is_none());
+        // Countdown off: no 1 Hz wake either.
+        ui.config.prayer_pill_seconds = true;
+        ui.config.prayer_countdown_mode = "off".to_string();
+        let _ = ui.tick(0.016);
+        assert!(ui.next_deadline_us().is_none());
     }
 
     #[test]

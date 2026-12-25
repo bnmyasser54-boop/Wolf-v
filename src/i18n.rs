@@ -210,6 +210,8 @@ pub struct Strings {
     pub prayer_cd_always: &'static str,
     pub prayer_cd_before: &'static str,
     pub prayer_cd_off: &'static str,
+    pub prayer_pill_secs_title: &'static str,
+    pub prayer_pill_secs_sub: &'static str,
     pub prayer_panel_cd_title: &'static str,
     pub prayer_panel_cd_sub: &'static str,
     pub web_browse_title: &'static str,
@@ -473,6 +475,8 @@ const EN: Strings = Strings {
     prayer_cd_always: "Always",
     prayer_cd_before: "Before prayer",
     prayer_cd_off: "Off",
+    prayer_pill_secs_title: "Live Seconds on Pill",
+    prayer_pill_secs_sub: "Count down every second on the compact pill (off: minutes only)",
     prayer_panel_cd_title: "Prayer Page Countdown",
     prayer_panel_cd_sub: "Big live countdown in the Prayer Times page",
     web_browse_title: "Web Browsing Mode",
@@ -733,6 +737,8 @@ const VI: Strings = Strings {
     prayer_cd_always: "Luôn luôn",
     prayer_cd_before: "Trước giờ cầu nguyện",
     prayer_cd_off: "Tắt",
+    prayer_pill_secs_title: "Giây trực tiếp trên thanh",
+    prayer_pill_secs_sub: "Đếm ngược từng giây trên thanh thu gọn (tắt: chỉ phút)",
     prayer_panel_cd_title: "Đếm ngược trong trang cầu nguyện",
     prayer_panel_cd_sub: "Đồng hồ đếm ngược lớn trong trang Giờ cầu nguyện",
     web_browse_title: "Chế độ lướt web",
@@ -1019,6 +1025,21 @@ pub fn prayer_countdown_text(lang: Lang, prayer: &str, secs: i64) -> String {
     }
 }
 
+/// Countdown label with seconds: "Fajr in 7h 39m 12s" (live pill countdown).
+pub fn prayer_countdown_text_secs(lang: Lang, prayer: &str, secs: i64) -> String {
+    if secs <= 0 {
+        return match lang {
+            Lang::Vi => format!("{prayer} bây giờ"),
+            _ => format!("{prayer} now"),
+        };
+    }
+    let cd = crate::prayer::format_countdown_seconds(secs);
+    match lang {
+        Lang::Vi => format!("{prayer} sau {cd}"),
+        _ => format!("{prayer} in {cd}"),
+    }
+}
+
 /// Reminder offset pill label: "15 min", "1h 30m", "At time".
 pub fn prayer_lead_label(lang: Lang, minutes: u32) -> String {
     if minutes == 0 {
@@ -1066,6 +1087,11 @@ mod tests {
         );
         assert_eq!(prayer_countdown_text(Lang::En, "Fajr", 20), "Fajr now");
         assert_eq!(prayer_countdown_text(Lang::Vi, "Fajr", 20), "Fajr bây giờ");
+        assert_eq!(
+            prayer_countdown_text_secs(Lang::En, "Fajr", 7 * 3600 + 39 * 60 + 12),
+            "Fajr in 7h 39m 12s"
+        );
+        assert_eq!(prayer_countdown_text_secs(Lang::En, "Fajr", 0), "Fajr now");
         assert_eq!(prayer_hud_text(Lang::En, "Fajr", 15), "Fajr in 15 min");
         assert_eq!(prayer_hud_text(Lang::En, "Fajr", 0), "Fajr time now");
     }
