@@ -2081,7 +2081,9 @@ impl UiState {
     /// or the live seconds countdown on the collapsed pill.
     fn prayer_second_tick_needed(&self) -> bool {
         if self.expanded {
-            self.expanded_panel == ExpandedPanel::Prayer && self.config.prayer_panel_countdown
+            // The prayer page has a live countdown and a "now" marker that travels along the
+            // timeline, so it always redraws once per second while open.
+            self.expanded_panel == ExpandedPanel::Prayer
         } else {
             self.prayer_pill_live()
         }
@@ -8921,21 +8923,60 @@ WidgetAction::SelectSearchTab(tab) => {
                 );
             }
 
-            // --- Every time on one timeline, with the next prayer highlighted ---
+            // --- Every time on one timeline: a track that fills up as the day passes, a live
+            // "now" marker that travels across each prayer point, and the next prayer ringed.
             let tl_top = panel_y + 82.0 * s;
             let tl_bottom = panel_y + panel_h - 6.0 * s;
             let tl_h = 48.0;
             let tl_y = tl_top + ((tl_bottom - tl_top - tl_h) * 0.5).max(0.0);
             let col_w = w0 / 6.0;
-            let dot_y = tl_y + 7.0;
+            let dot_y = tl_y + 9.0;
+            let first_x = x0 + col_w * 0.5;
+            let last_x = x0 + w0 - col_w * 0.5;
+
+            // Continuous "now" position: interpolated between the two surrounding prayers so the
+            // marker glides across each dot instead of jumping from one to the next.
+            let now_x = prayer_timeline_now_x(&times, now_min, first_x, col_w);
+
+            // Track + the elapsed part of it (theme-colored).
+            r.draw_line(first_x, dot_y, last_x, dot_y, 2.0, Rgba::new(1.0, 1.0, 1.0, 0.18));
+            if now_x > first_x + 0.5 {
+                r.draw_line(
+                    first_x,
+                    dot_y,
+                    now_x.min(last_x),
+                    dot_y,
+                    2.0,
+                    accent.with_alpha(0.92),
+                );
+            }
+
+            // The live "now" marker: a soft halo, a white tick, and the current clock time above.
+            r.fill_circle(now_x, dot_y, 7.0, accent.with_alpha(0.20));
             r.draw_line(
-                x0 + col_w * 0.5,
-                dot_y,
-                x0 + w0 - col_w * 0.5,
-                dot_y,
-                1.5,
-                Rgba::new(1.0, 1.0, 1.0, 0.20),
+                now_x,
+                dot_y - 7.0,
+                now_x,
+                dot_y + 7.0,
+                2.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.95),
             );
+            let now_txt = crate::prayer::format_hm(now_min, self.config.clock_24h);
+            let now_w = 56.0;
+            r.draw_text(
+                &now_txt,
+                (now_x - now_w * 0.5).clamp(x0, x0 + w0 - now_w),
+                dot_y - 22.0,
+                now_w,
+                14.0,
+                family,
+                9.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                TextAlign::Center,
+                crisp,
+            );
+
             for prayer in crate::prayer::ALL {
                 let idx = prayer.index();
                 let col_x = x0 + col_w * idx as f32;
@@ -8943,22 +8984,21 @@ WidgetAction::SelectSearchTab(tab) => {
                 let is_next = prayer == next_prayer;
                 let passed = times[idx] <= now_min;
                 if is_next {
-                    r.fill_circle(pcx, dot_y, 7.5, accent.with_alpha(0.22));
-                    r.fill_circle(pcx, dot_y, 4.6, accent);
+                    // Ringed dot: the prayer we are waiting for.
+                    r.fill_circle(pcx, dot_y, 8.0, accent.with_alpha(0.20));
+                    r.fill_circle(pcx, dot_y, 5.0, Rgba::new(0.06, 0.07, 0.09, 0.92));
+                    r.draw_circle(pcx, dot_y, 5.4, 2.0, accent);
+                } else if prayer == crate::prayer::Prayer::Sunrise {
+                    r.fill_circle(pcx, dot_y, 2.8, Rgba::new(1.0, 1.0, 1.0, 0.70));
+                } else if passed {
+                    r.fill_circle(pcx, dot_y, 3.4, accent.with_alpha(0.90));
                 } else {
-                    let dot_col = if prayer == crate::prayer::Prayer::Sunrise {
-                        Rgba::new(1.0, 1.0, 1.0, 0.50)
-                    } else if passed {
-                        Rgba::new(1.0, 1.0, 1.0, 0.34)
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.80)
-                    };
-                    r.fill_circle(pcx, dot_y, 3.4, dot_col);
+                    r.fill_circle(pcx, dot_y, 3.4, Rgba::new(1.0, 1.0, 1.0, 0.38));
                 }
                 r.draw_text(
                     prayer.display_name(&self.config.prayer_names_lang),
                     col_x,
-                    tl_y + 14.0,
+                    tl_y + 20.0,
                     col_w,
                     14.0,
                     family,
@@ -8978,9 +9018,9 @@ WidgetAction::SelectSearchTab(tab) => {
                 r.draw_text(
                     &time_txt,
                     col_x,
-                    tl_y + 28.0,
+                    tl_y + 33.0,
                     col_w,
-                    18.0,
+                    16.0,
                     family,
                     11.0 * fscale,
                     if is_next { 700 } else { 600 },
@@ -15685,6 +15725,26 @@ fn draw_text_caret(
     r.fill_rounded_rect(cx, cy, 1.4, ch, 0.7, accent);
 }
 
+/// Maps the current minute of day onto the prayer timeline x position: interpolated between
+/// the two surrounding prayers so the live marker glides across each dot (clamped to the ends
+/// before Fajr and after Isha).
+fn prayer_timeline_now_x(times: &[u32; 6], now_min: u32, first_x: f32, col_w: f32) -> f32 {
+    if now_min <= times[0] {
+        return first_x;
+    }
+    if now_min >= times[5] {
+        return first_x + col_w * 5.0;
+    }
+    for i in 0..5 {
+        let (t0, t1) = (times[i], times[i + 1]);
+        if now_min <= t1 {
+            let frac = (now_min - t0) as f32 / (t1 - t0).max(1) as f32;
+            return first_x + col_w * (i as f32 + frac);
+        }
+    }
+    first_x + col_w * 5.0
+}
+
 /// Display name of a lyric source id (sources panel).
 fn lyrics_source_name(id: &str) -> &str {
     match id {
@@ -18368,6 +18428,32 @@ mod tests {
     }
 
     #[test]
+    fn prayer_timeline_now_marker_interpolates_between_prayers() {
+        // Fajr 5:16, Sunrise 6:49, Dhuhr 11:55, Asr 14:43, Maghrib 17:02, Isha 18:25.
+        let times: [u32; 6] = [316, 409, 715, 883, 1022, 1105];
+        let (first_x, col_w) = (10.0f32, 50.0f32);
+        // Before Fajr → clamped at the first dot.
+        assert!((prayer_timeline_now_x(&times, 100, first_x, col_w) - 10.0).abs() < 0.01);
+        // Exactly at Fajr → the first dot.
+        assert!((prayer_timeline_now_x(&times, 316, first_x, col_w) - 10.0).abs() < 0.01);
+        // 46 minutes into the 93-minute Fajr→Sunrise gap: just under half a column in.
+        let mid = prayer_timeline_now_x(&times, 362, first_x, col_w);
+        let expect = 10.0 + 50.0 * (46.0 / 93.0);
+        assert!((mid - expect).abs() < 0.05, "mid = {mid}");
+        // At Dhuhr → its own dot (index 2).
+        assert!((prayer_timeline_now_x(&times, 715, first_x, col_w) - 110.0).abs() < 0.01);
+        // After Isha → clamped at the last dot.
+        assert!((prayer_timeline_now_x(&times, 1439, first_x, col_w) - 260.0).abs() < 0.01);
+        // Monotonic across the day (the marker only ever moves forward).
+        let mut prev = f32::MIN;
+        for m in (300..1200).step_by(7) {
+            let x = prayer_timeline_now_x(&times, m, first_x, col_w);
+            assert!(x >= prev - 0.001, "went backwards at {m}: {x} < {prev}");
+            prev = x;
+        }
+    }
+
+    #[test]
     fn karaoke_style_setting_switches_between_soft_and_pop() {
         let mut ui = make_test_ui(AppConfig::default());
         assert_eq!(ui.config.lyrics_karaoke_style, "soft");
@@ -18455,8 +18541,12 @@ mod tests {
             .next_deadline_us()
             .expect("the open Prayer page arms a 1 Hz countdown wake");
         assert!(us <= 1_000_000, "expected a wake within one second, got {us}us");
-        // Turning the page countdown off drops the 1 Hz wake again.
+        // The live timeline "now" marker keeps the 1 Hz wake even with the countdown off.
         ui.config.prayer_panel_countdown = false;
+        let _ = ui.tick(0.016);
+        assert!(ui.next_deadline_us().is_some());
+        // Leaving the Prayer page drops the 1 Hz wake.
+        ui.expanded_panel = ExpandedPanel::Media;
         let _ = ui.tick(0.016);
         assert!(ui.next_deadline_us().is_none());
     }
