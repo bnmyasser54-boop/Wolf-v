@@ -116,6 +116,19 @@ impl TrackLyrics {
     }
 }
 
+/// Lyric source ids used by the preferences list (first = tried first).
+pub const SOURCE_LRCLIB: &str = "lrclib";
+pub const SOURCE_NETEASE: &str = "netease";
+pub const SOURCE_UNISON: &str = "unison";
+
+/// What a source has for the current track (for the sources panel).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LyricsSourceStatus {
+    pub id: String,
+    pub found: bool,
+    pub word_synced: bool,
+}
+
 #[derive(Debug, Clone)]
 enum LyricsMsg {
     Fetch {
@@ -127,14 +140,25 @@ enum LyricsMsg {
         duration_secs: f64,
         source_hint: String,
         video_id: Option<String>,
+        source_order: Vec<String>,
+    },
+    /// Checks every lyric source for the current track (sources panel).
+    Probe {
+        title: String,
+        artist: String,
+        duration_secs: f64,
+        video_id: Option<String>,
     },
     Clear,
 }
 
 pub struct LyricsController {
     pub latest: Arc<Mutex<TrackLyrics>>,
+    /// Per-source availability for the sources panel (filled by `probe_sources`).
+    pub probe: Arc<Mutex<Vec<LyricsSourceStatus>>>,
     tx: Sender<LyricsMsg>,
     last_requested_key: String,
+    source_order: Vec<String>,
 }
 
 fn is_valid_yt_video_id(s: &str) -> bool {
@@ -180,6 +204,37 @@ impl LyricsController {
             duration_secs,
             source_hint: source_hint.trim().to_string(),
             video_id: vid_clean.map(str::to_string),
+            source_order: self.source_order.clone(),
+        });
+    }
+
+    /// Preferred lyric sources, first = tried first (from Settings / the sources panel).
+    pub fn set_source_order(&mut self, order: Vec<String>) {
+        self.source_order = order;
+    }
+
+    /// Forget the current request so the next `request()` fetches again (source reorder).
+    pub fn force_reload(&mut self) {
+        self.last_requested_key.clear();
+    }
+
+    /// Asks the worker to check which sources have lyrics for this track.
+    pub fn probe_sources(
+        &mut self,
+        title: &str,
+        artist: &str,
+        duration_secs: f64,
+        video_id: Option<&str>,
+    ) {
+        let t = title.trim();
+        if t.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(LyricsMsg::Probe {
+            title: t.to_string(),
+            artist: artist.trim().to_string(),
+            duration_secs,
+            video_id: video_id.map(str::trim).filter(|v| is_valid_yt_video_id(v)).map(str::to_string),
         });
     }
 
@@ -3173,6 +3228,7 @@ fn fetch_word_synced_lyrics(
     raw_artist: &str,
     duration_secs: f64,
     video_id: Option<&str>,
+    source_order: &[String],
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Option<Vec<LyricLine>> {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
@@ -3182,48 +3238,159 @@ fn fetch_word_synced_lyrics(
         return None;
     }
 
-    // 1. Unison community word-synced lyrics, keyed by YouTube video id.
-    let vid = video_id
-        .map(str::to_string)
-        .filter(|v| is_valid_yt_video_id(v))
-        .or_else(|| {
-            if cancelled() {
-                None
-            } else {
-                resolve_youtube_video_id(http, raw_title, &clean_title, &clean_artist, duration_secs)
-            }
-        });
-    if let Some(vid) = vid {
-        if !cancelled() {
-            let (mut u_lines, exact_vid, _clean) =
-                fetch_unison_by_video_id(http, &vid, &clean_title, &clean_artist, duration_secs);
-            if has_real_word_timing(&u_lines) {
-                if !exact_vid && !cancelled() {
-                    maybe_align_mv_lyrics(
-                        http,
-                        &mut u_lines,
-                        None,
-                        raw_title,
-                        &clean_title,
-                        &clean_artist,
-                        duration_secs,
-                        "",
-                        Some(&vid),
-                    );
-                }
-                return Some(u_lines);
-            }
+    // Word-synced sources in the user's preferred order (missing ones are appended).
+    let mut order: Vec<&str> = Vec::new();
+    for src in source_order {
+        if (src == SOURCE_UNISON || src == SOURCE_NETEASE) && !order.contains(&src.as_str()) {
+            order.push(src.as_str());
+        }
+    }
+    for extra in [SOURCE_UNISON, SOURCE_NETEASE] {
+        if !order.contains(&extra) {
+            order.push(extra);
         }
     }
 
-    // 2. NetEase Cloud Music `yrc` (per-word timings).
-    if !clean_artist.is_empty() && !cancelled() {
-        let (lines, _ok) = fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
-        if has_real_word_timing(&lines) {
-            return Some(lines);
+    for src in order {
+        if cancelled() {
+            return None;
+        }
+        match src {
+            SOURCE_UNISON => {
+                // Community word-synced lyrics, keyed by YouTube video id.
+                let vid = video_id
+                    .map(str::to_string)
+                    .filter(|v| is_valid_yt_video_id(v))
+                    .or_else(|| {
+                        if cancelled() {
+                            None
+                        } else {
+                            resolve_youtube_video_id(
+                                http,
+                                raw_title,
+                                &clean_title,
+                                &clean_artist,
+                                duration_secs,
+                            )
+                        }
+                    });
+                if let Some(vid) = vid {
+                    if !cancelled() {
+                        let (mut u_lines, exact_vid, _clean) = fetch_unison_by_video_id(
+                            http,
+                            &vid,
+                            &clean_title,
+                            &clean_artist,
+                            duration_secs,
+                        );
+                        if has_real_word_timing(&u_lines) {
+                            if !exact_vid && !cancelled() {
+                                maybe_align_mv_lyrics(
+                                    http,
+                                    &mut u_lines,
+                                    None,
+                                    raw_title,
+                                    &clean_title,
+                                    &clean_artist,
+                                    duration_secs,
+                                    "",
+                                    Some(&vid),
+                                );
+                            }
+                            return Some(u_lines);
+                        }
+                    }
+                }
+            }
+            SOURCE_NETEASE => {
+                if !clean_artist.is_empty() && !cancelled() {
+                    let (lines, _ok) =
+                        fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
+                    if has_real_word_timing(&lines) {
+                        return Some(lines);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
+}
+
+/// Checks every lyric source for the current track (sources panel): found? word-synced?
+fn probe_lyrics_sources(
+    http: &mut WinHttpClient,
+    raw_title: &str,
+    raw_artist: &str,
+    duration_secs: f64,
+    video_id: Option<&str>,
+) -> Vec<LyricsSourceStatus> {
+    let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
+    let clean_title = truncate_chars(&raw_ct, 160);
+    let clean_artist = truncate_chars(&raw_ca, 120);
+    let mut out: Vec<LyricsSourceStatus> = Vec::new();
+    if clean_title.is_empty() {
+        return out;
+    }
+
+    // LRCLIB (line-synced; enhanced LRC with word tags counts as word-synced)
+    let mut lrclib_found = false;
+    let mut lrclib_words = false;
+    if !clean_artist.is_empty() {
+        let q = format!(
+            "/api/search?track_name={}&artist_name={}",
+            url_encode_component(&clean_title),
+            url_encode_component(&clean_artist)
+        );
+        if let Ok((200, body)) = http.get("lrclib.net", &q, "Accept: application/json\r\n") {
+            if let Ok(records) = serde_json::from_str::<Vec<LrcLibRecord>>(&body) {
+                for r in &records {
+                    if let Some(sync) = r.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let lines = parse_lrc_with_duration(sync, None);
+                        if !lines.is_empty() {
+                            lrclib_found = true;
+                            lrclib_words = has_real_word_timing(&lines);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push(LyricsSourceStatus {
+        id: SOURCE_LRCLIB.to_string(),
+        found: lrclib_found,
+        word_synced: lrclib_words,
+    });
+
+    // NetEase Cloud Music (yrc word-synced)
+    let ne_lines = if clean_artist.is_empty() || duration_secs < 15.0 {
+        Vec::new()
+    } else {
+        fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs).0
+    };
+    out.push(LyricsSourceStatus {
+        id: SOURCE_NETEASE.to_string(),
+        found: !ne_lines.is_empty(),
+        word_synced: has_real_word_timing(&ne_lines),
+    });
+
+    // Unison community lyrics (TTML spans, by YouTube video id)
+    let vid = video_id
+        .map(str::to_string)
+        .filter(|v| is_valid_yt_video_id(v))
+        .or_else(|| resolve_youtube_video_id(http, raw_title, &clean_title, &clean_artist, duration_secs));
+    let u_lines = match vid.as_deref() {
+        Some(v) => fetch_unison_by_video_id(http, v, &clean_title, &clean_artist, duration_secs).0,
+        None => Vec::new(),
+    };
+    out.push(LyricsSourceStatus {
+        id: SOURCE_UNISON.to_string(),
+        found: !u_lines.is_empty(),
+        word_synced: has_real_word_timing(&u_lines),
+    });
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3235,6 +3402,7 @@ fn fetch_synced_lyrics(
     duration_secs: f64,
     source_hint: &str,
     video_id: Option<&str>,
+    source_order: &[String],
     cancelled: &mut dyn FnMut() -> bool,
 ) -> FetchOutcome {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
@@ -3249,14 +3417,35 @@ fn fetch_synced_lyrics(
         };
     }
 
-    // 0. For YouTube / YouTube Music tracks with a known videoId, check Unison's videoId-keyed
-    // community synced lyrics first — when matched by exact videoId, timestamps already match that cut!
-    if let Some(vid) = video_id.filter(|v| is_valid_yt_video_id(v)) {
-        let (u_lines, exact_vid, _u_clean) =
-            fetch_unison_by_video_id(http, vid, &clean_title, &clean_artist, duration_secs);
-        if !u_lines.is_empty() {
-            let mut lines = u_lines;
-            if !exact_vid && !cancelled() {
+    // 0. Sources the user dragged above LRCLIB in the sources panel are tried first, in their
+    //    order. The default order starts with Unison, so a YouTube track with a known videoId
+    //    checks Unison's videoId-keyed community lyrics first (exact timestamps for that cut).
+    for src in source_order {
+        if cancelled() {
+            break;
+        }
+        if src == SOURCE_LRCLIB {
+            break; // everything from here on runs the normal pipeline (LRCLIB first)
+        }
+        let mut lines = match src.as_str() {
+            SOURCE_UNISON => video_id
+                .filter(|v| is_valid_yt_video_id(v))
+                .map(|vid| {
+                    fetch_unison_by_video_id(http, vid, &clean_title, &clean_artist, duration_secs).0
+                })
+                .unwrap_or_default(),
+            SOURCE_NETEASE => {
+                if clean_artist.is_empty() || duration_secs < 15.0 {
+                    Vec::new()
+                } else {
+                    fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs).0
+                }
+            }
+            _ => Vec::new(),
+        };
+        if !lines.is_empty() {
+            let exact_vid = video_id.is_some_and(is_valid_yt_video_id);
+            if src == SOURCE_UNISON && !exact_vid && !cancelled() {
                 maybe_align_mv_lyrics(
                     http,
                     &mut lines,
@@ -3903,10 +4092,21 @@ pub fn start_lyrics_service(wake: Arc<dyn Fn() + Send + Sync>) -> LyricsControll
     start_lyrics_service_inner(wake)
 }
 
+/// Default lyric-source preference order (first = tried first).
+pub fn default_source_order() -> Vec<String> {
+    vec![
+        SOURCE_UNISON.to_string(),
+        SOURCE_LRCLIB.to_string(),
+        SOURCE_NETEASE.to_string(),
+    ]
+}
+
 fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsController {
     let latest = Arc::new(Mutex::new(TrackLyrics::default()));
+    let probe = Arc::new(Mutex::new(Vec::<LyricsSourceStatus>::new()));
     let (tx, rx) = mpsc::channel::<LyricsMsg>();
     let latest_bg = latest.clone();
+    let probe_bg = probe.clone();
 
     let _ = std::thread::Builder::new()
         .name("lyrics-service".to_string())
@@ -3959,6 +4159,24 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                     LyricsMsg::Clear => {
                         notify_ui(TrackLyrics::default());
                     }
+                    LyricsMsg::Probe {
+                        title,
+                        artist,
+                        duration_secs,
+                        video_id,
+                    } => {
+                        let statuses = probe_lyrics_sources(
+                            &mut http,
+                            &title,
+                            &artist,
+                            duration_secs,
+                            video_id.as_deref(),
+                        );
+                        if let Ok(mut g) = probe_bg.lock() {
+                            *g = statuses;
+                        }
+                        wake_ui();
+                    }
                     LyricsMsg::Fetch {
                         track_key,
                         cache_key,
@@ -3968,6 +4186,7 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                         duration_secs,
                         source_hint,
                         video_id,
+                        source_order,
                     } => {
                         // 1. Hot in-memory LRU cache (12 tracks)
                         if let Some((cached_lines, cached_dur)) = cache.get(&cache_key) {
@@ -4033,6 +4252,7 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                                 duration_secs,
                                 &source_hint,
                                 video_id.as_deref(),
+                                &source_order,
                                 &mut check_cancel,
                             )
                         };
@@ -4115,6 +4335,7 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                                     &artist,
                                     duration_secs,
                                     video_id.as_deref(),
+                                    &source_order,
                                     &mut check_cancel,
                                 )
                             };
@@ -4148,8 +4369,10 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
 
     LyricsController {
         latest,
+        probe,
         tx,
         last_requested_key: String::new(),
+        source_order: default_source_order(),
     }
 }
 
@@ -4895,6 +5118,7 @@ mod tests {
             361.0,
             "Chrome",
             None,
+            &default_source_order(),
             &mut never_cancel,
         );
         assert!(!out1.lines.is_empty(), "expected lyrics for I-Y4kN5LXy8");
@@ -4918,6 +5142,7 @@ mod tests {
             302.0,
             "Chrome",
             None,
+            &default_source_order(),
             &mut never_cancel,
         );
         assert!(!out2.lines.is_empty(), "expected lyrics for BMtaUb-E5Uc");

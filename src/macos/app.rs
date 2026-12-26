@@ -593,6 +593,8 @@ impl MacApp {
                 .as_ref()
                 .and_then(|h| h.video_id.as_deref())
                 .or(bridge_vid.as_deref());
+            self.lyrics_ctrl
+                .set_source_order(self.ui.config.lyrics_source_order.clone());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
@@ -624,6 +626,9 @@ impl MacApp {
                 AppEvent::LyricsUpdated => {
                     if let Ok(lyr) = self.lyrics_ctrl.latest.lock() {
                         self.ui.on_lyrics_update(lyr.clone());
+                    }
+                    if let Ok(p) = self.lyrics_ctrl.probe.lock() {
+                        self.ui.on_lyrics_probe_update(p.clone());
                     }
                 }
                 AppEvent::SearchUpdated => {
@@ -930,6 +935,24 @@ impl MacApp {
                 UiEffect::RefreshWeather { force } => {
                     self.weather_ctrl
                         .request_refresh(&self.ui.config.weather_city, force);
+                }
+                UiEffect::ProbeLyricsSources => {
+                    let vid = self
+                        .ui
+                        .media
+                        .browser_tab_hint
+                        .as_ref()
+                        .and_then(|h| h.video_id.clone());
+                    self.lyrics_ctrl.probe_sources(
+                        &self.ui.media.title,
+                        &self.ui.media.artist,
+                        self.ui.media.duration_secs,
+                        vid.as_deref(),
+                    );
+                }
+                UiEffect::ReloadLyrics => {
+                    self.lyrics_ctrl.force_reload();
+                    self.sync_lyrics_request();
                 }
                 UiEffect::RefreshControlCenter => {
                     self.cc_ctrl.refresh();

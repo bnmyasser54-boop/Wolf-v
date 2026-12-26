@@ -350,6 +350,11 @@ impl CoreRuntime {
                         drop(lyr);
                         self.ui.on_lyrics_update(data);
                     }
+                    if let Ok(p) = self.lyrics_ctrl.probe.lock() {
+                        let data = p.clone();
+                        drop(p);
+                        self.ui.on_lyrics_probe_update(data);
+                    }
                 }
                 AppEvent::SearchUpdated => {
                     let snap = self.search_ctrl.latest.lock().ok().map(|g| g.clone());
@@ -502,6 +507,8 @@ impl CoreRuntime {
                 .as_ref()
                 .and_then(|h| h.video_id.as_deref())
                 .or(bridge_vid.as_deref());
+            self.lyrics_ctrl
+                .set_source_order(self.ui.config.lyrics_source_order.clone());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
@@ -706,6 +713,24 @@ impl CoreRuntime {
                 UiEffect::RefreshWeather { force } => {
                     self.weather_ctrl
                         .request_refresh(&self.ui.config.weather_city, force);
+                }
+                UiEffect::ProbeLyricsSources => {
+                    let vid = self
+                        .ui
+                        .media
+                        .browser_tab_hint
+                        .as_ref()
+                        .and_then(|h| h.video_id.clone());
+                    self.lyrics_ctrl.probe_sources(
+                        &self.ui.media.title,
+                        &self.ui.media.artist,
+                        self.ui.media.duration_secs,
+                        vid.as_deref(),
+                    );
+                }
+                UiEffect::ReloadLyrics => {
+                    self.lyrics_ctrl.force_reload();
+                    self.sync_lyrics_request();
                 }
                 UiEffect::RefreshControlCenter => {
                     self.cc_ctrl.refresh();

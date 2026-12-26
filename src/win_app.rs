@@ -1169,6 +1169,8 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
             .as_ref()
             .and_then(|h| h.video_id.as_deref())
             .or(bridge_vid.as_deref());
+        ctx.lyrics_ctrl
+            .set_source_order(ctx.ui.config.lyrics_source_order.clone());
         ctx.lyrics_ctrl.request(
             &ctx.ui.media.title,
             &ctx.ui.media.artist,
@@ -1498,6 +1500,24 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::RefreshWeather { force } => {
                 ctx.weather_ctrl
                     .request_refresh(&ctx.ui.config.weather_city, force);
+            }
+            UiEffect::ProbeLyricsSources => {
+                let vid = ctx
+                    .ui
+                    .media
+                    .browser_tab_hint
+                    .as_ref()
+                    .and_then(|h| h.video_id.clone());
+                ctx.lyrics_ctrl.probe_sources(
+                    &ctx.ui.media.title,
+                    &ctx.ui.media.artist,
+                    ctx.ui.media.duration_secs,
+                    vid.as_deref(),
+                );
+            }
+            UiEffect::ReloadLyrics => {
+                ctx.lyrics_ctrl.force_reload();
+                sync_lyrics_request(ctx);
             }
             UiEffect::RefreshControlCenter => {
                 ctx.cc_ctrl.refresh();
@@ -1843,6 +1863,11 @@ unsafe extern "system" fn wnd_proc(
                     let data = lyr.clone();
                     drop(lyr);
                     ctx.ui.on_lyrics_update(data);
+                }
+                if let Ok(p) = ctx.lyrics_ctrl.probe.lock() {
+                    let data = p.clone();
+                    drop(p);
+                    ctx.ui.on_lyrics_probe_update(data);
                 }
             });
             LRESULT(0)

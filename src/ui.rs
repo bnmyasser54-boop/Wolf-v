@@ -172,6 +172,7 @@ pub enum WidgetAction {
     SetLyricsAlign(&'static str),
     SetLyricsTransition(&'static str),
     ToggleLyricsExpandedKaraoke,
+    ToggleLyricsSources,
     ToggleAutoBtLyricsOffset,
     NudgeSongLyricOffset(f32),
     ResetSongLyricOffset,
@@ -300,6 +301,10 @@ pub enum UiEffect {
     SpotifyConnect,
     SpotifyDisconnect,
     FocusTimerCompleted,
+    /// Ask the lyrics worker which sources have lyrics for the current track (sources panel).
+    ProbeLyricsSources,
+    /// Re-run the lyrics fetch for the current track (after changing the source order).
+    ReloadLyrics,
     SearchMusic {
         query: String,
         target: crate::search::SearchTarget,
@@ -530,6 +535,18 @@ pub struct UiState {
     prayer_second_unix: i64,
     /// Instant of the next 1 Hz prayer countdown wake (set by `tick`, read by `next_deadline_us`).
     prayer_tick_at: Option<Instant>,
+    /// Lyric sources availability for the current track (sources panel).
+    pub lyrics_sources: Vec<crate::lyrics::LyricsSourceStatus>,
+    pub lyrics_sources_open: bool,
+    lyrics_src_rows: Vec<RectF>,
+    lyrics_src_drag: Option<usize>,
+    /// Smoothed karaoke sweep (0..1) actually drawn — eases toward the word-timed target so
+    /// playback-position corrections never make the highlight jump or run backwards.
+    karaoke_shown: f32,
+    /// Line the smoothed sweep belongs to (reset to 0 when the line changes).
+    karaoke_line: Option<usize>,
+    /// True while the sweep is rewinding after a real seek (keeps rewinding to the target).
+    karaoke_rewinding: bool,
 
     // Ctrl+Space search bar (turns the compact pill into a search field)
     pub search_bar_open: bool,
@@ -748,6 +765,13 @@ impl UiState {
             prayer_last_check_unix: crate::prayer::now_unix(),
             prayer_second_unix: 0,
             prayer_tick_at: None,
+            lyrics_sources: Vec::new(),
+            lyrics_sources_open: false,
+            lyrics_src_rows: Vec::new(),
+            lyrics_src_drag: None,
+            karaoke_shown: 0.0,
+            karaoke_line: None,
+            karaoke_rewinding: false,
             search_bar_open: false,
             search_bar_buf: String::new(),
             search_bar_shortcut: None,
@@ -1168,10 +1192,31 @@ impl UiState {
                     && !self.is_lyric_pill_active()))
     }
 
-    /// Karaoke sweep position (0..1) of the current line. Follows the word-by-word timings
-    /// when the line has them (NetEase yrc, TTML spans, enhanced LRC — or words synthesized
-    /// from the line span), so the highlight pauses on held words and jumps on fast ones.
-    fn karaoke_progress(&self) -> f32 {
+    /// Estimated visual width of one character (so the sweep follows pixel widths, not just
+    /// character counts — "ill" is much narrower than "WWW").
+    fn lyric_char_weight(c: char) -> f32 {
+        match c {
+            'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ';' | ':' | '\'' | '!' | '|'
+            | ' ' => 0.42,
+            'm' | 'w' | 'M' | 'W' => 1.35,
+            'c' | 's' | 'z' | 'e' | 'a' | 'o' | 'u' | 'n' | 'h' | 'k' | 'v' | 'x' | 'y' => 0.82,
+            c if c.is_uppercase() => 1.05,
+            _ => 0.9,
+        }
+    }
+
+    /// Word-weighted width of a lyric word.
+    fn lyric_word_weight(text: &str) -> f32 {
+        text.chars()
+            .map(Self::lyric_char_weight)
+            .sum::<f32>()
+            .max(0.05)
+    }
+
+    /// Where the karaoke sweep should be (0..1) for the current line, from the word-by-word
+    /// timings (NetEase yrc, TTML spans, enhanced LRC — or words synthesized from the line
+    /// span), so the highlight pauses on held words and jumps on fast ones.
+    fn karaoke_target(&self) -> f32 {
         let Some(idx) = self.lyric_line_idx else {
             return 1.0;
         };
@@ -1185,7 +1230,7 @@ impl UiState {
             let mut total = 0.0f32;
             let mut sung = 0.0f32;
             for w in &cur_line.words {
-                let len = w.text.chars().count().max(1) as f32;
+                let len = Self::lyric_word_weight(&w.text);
                 total += len;
                 let frac = if eff_pos >= w.end {
                     1.0
@@ -1211,6 +1256,42 @@ impl UiState {
             .unwrap_or(cur_line.time_secs + 4.0);
         let span = (next_time - cur_line.time_secs).clamp(1.0, 12.0);
         ((eff_pos - cur_line.time_secs) / span).clamp(0.0, 1.0) as f32
+    }
+
+    /// The karaoke sweep actually drawn: the target eased over ~50ms, monotonic inside a line
+    /// (small backward position jitters are ignored; a real seek follows).
+    fn karaoke_progress(&self) -> f32 {
+        self.karaoke_shown.clamp(0.0, 1.0)
+    }
+
+    /// Advances the smoothed karaoke sweep toward its target (called every tick).
+    fn advance_karaoke(&mut self, dt: f32) {
+        let target = self.karaoke_target();
+        if self.karaoke_line != self.lyric_line_idx {
+            // New line: start at the line's own beginning (no leftover from the previous line).
+            self.karaoke_line = self.lyric_line_idx;
+            self.karaoke_shown = target.min(0.05);
+            self.karaoke_rewinding = false;
+            return;
+        }
+        if dt <= 0.0 {
+            return;
+        }
+        // Forward: follow quickly. Tiny backward corrections (SMTC anchor jitter) are ignored so
+        // the highlight never rewinds; a real seek rewinds smoothly (slower than forward).
+        let diff = target - self.karaoke_shown;
+        let (goal, k) = if diff >= 0.0 {
+            self.karaoke_rewinding = false;
+            (target, 1.0 - (-dt * 22.0).exp())
+        } else if diff > -0.15 && !self.karaoke_rewinding {
+            (self.karaoke_shown, 0.0)
+        } else {
+            // Real seek: rewind smoothly all the way to the target.
+            self.karaoke_rewinding = true;
+            (target, 1.0 - (-dt * 8.0).exp())
+        };
+        self.karaoke_shown += (goal - self.karaoke_shown) * k;
+        self.karaoke_shown = self.karaoke_shown.clamp(0.0, 1.0);
     }
 
     fn is_taskbar_docked(&self) -> bool {
@@ -1567,6 +1648,8 @@ impl UiState {
                 self.dirty = true;
             }
         }
+        // Ease the karaoke sweep toward its word-timed target.
+        self.advance_karaoke(dt);
     }
 
     fn expanded_lyrics_stage_h(&self, scale: f32) -> f32 {
@@ -2697,6 +2780,29 @@ impl UiState {
         self.mouse_x = x;
         self.mouse_y = y;
         let mut effects = Vec::new();
+        // Lyrics sources panel: press on a row to drag it (a plain tap moves it to the top).
+        if self.lyrics_sources_open {
+            if let Some(idx) = self
+                .lyrics_src_rows
+                .iter()
+                .position(|r| r.contains(x, y))
+            {
+                self.lyrics_src_drag = Some(idx);
+                self.dirty = true;
+                return (effects, false);
+            }
+            // Clicking elsewhere inside the stage closes the panel.
+            if self
+                .lyrics_stage_rect
+                .map(|r| r.contains(x, y))
+                .unwrap_or(false)
+            {
+                self.lyrics_sources_open = false;
+                self.lyrics_src_drag = None;
+                self.dirty = true;
+                return (effects, false);
+            }
+        }
         // Any click closes the Ctrl+Space search bar (and is consumed by it).
         if self.search_bar_open {
             let fx = self.close_search_bar();
@@ -3067,6 +3173,14 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.lyric_cur_w = 0.0;
                     self.lyric_scroll_px = 0.0;
                     effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleLyricsSources => {
+                    self.lyrics_sources_open = !self.lyrics_sources_open;
+                    if self.lyrics_sources_open {
+                        self.lyrics_sources.clear();
+                        effects.push(UiEffect::ProbeLyricsSources);
+                    }
+                    self.dirty = true;
                 }
                 WidgetAction::ToggleLyricsExpandedKaraoke => {
                     self.config.lyrics_expanded_karaoke = !self.config.lyrics_expanded_karaoke;
@@ -3604,6 +3718,19 @@ WidgetAction::SelectSearchTab(tab) => {
 
     pub fn on_mouse_up(&mut self, x: f32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        if let Some(from) = self.lyrics_src_drag.take() {
+            let dropped = self
+                .lyrics_src_rows
+                .iter()
+                .position(|r| r.contains(self.mouse_x, self.mouse_y));
+            // Dropped on another row → that position; otherwise (a tap) → the top.
+            let to = match dropped {
+                Some(i) if i != from => i,
+                _ => 0,
+            };
+            self.reorder_lyrics_source(from, to, &mut effects);
+            self.dirty = true;
+        }
         if let Some((idx, _, _)) = self.pending_shelf_row.take() {
             if let Some(p) = self.config.pinned_files.get(idx).cloned() {
                 effects.push(UiEffect::OpenFilePath(p));
@@ -3749,6 +3876,197 @@ WidgetAction::SelectSearchTab(tab) => {
             effects.push(UiEffect::AdjustVolume(step));
         }
         effects
+    }
+
+    /// Source availability arrived from the lyrics worker (sources panel).
+    pub fn on_lyrics_probe_update(&mut self, sources: Vec<crate::lyrics::LyricsSourceStatus>) {
+        self.lyrics_sources = sources;
+        self.dirty = true;
+    }
+
+    /// Moves lyric source `from` to position `to`, saves the order and re-fetches the track.
+    fn reorder_lyrics_source(&mut self, from: usize, to: usize, effects: &mut Vec<UiEffect>) {
+        let mut order = self.config.lyrics_source_order.clone();
+        if from >= order.len() {
+            return;
+        }
+        let to = to.min(order.len().saturating_sub(1));
+        if from == to {
+            return;
+        }
+        let item = order.remove(from);
+        order.insert(to, item);
+        self.config.lyrics_source_order = order;
+        effects.push(UiEffect::SaveConfig);
+        effects.push(UiEffect::ReloadLyrics);
+        effects.push(UiEffect::ProbeLyricsSources);
+        self.dirty = true;
+    }
+
+    /// Draws the small sources button on the lyrics stage and, when open, the source list
+    /// (tap a row to move it to the top, or drag it to reorder).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyrics_sources(
+        &mut self,
+        r: &mut NativeRenderer,
+        stage: RectF,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        tr: &i18n::Strings,
+    ) {
+        let btn = RectF {
+            x: stage.x + 8.0,
+            y: stage.y + 5.0,
+            w: 20.0,
+            h: 18.0,
+        };
+        let hov = btn.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            btn.x,
+            btn.y,
+            btn.w,
+            btn.h,
+            9.0,
+            Rgba::new(
+                1.0,
+                1.0,
+                1.0,
+                if self.lyrics_sources_open {
+                    0.26
+                } else if hov {
+                    0.18
+                } else {
+                    0.10
+                },
+            ),
+        );
+        for i in 0..3 {
+            r.fill_rounded_rect(
+                btn.x + 5.0,
+                btn.y + 5.0 + i as f32 * 3.4,
+                btn.w - 10.0,
+                1.4,
+                0.7,
+                Rgba::new(1.0, 1.0, 1.0, 0.85),
+            );
+        }
+        self.widgets.push(HitItem {
+            rect: btn,
+            action: WidgetAction::ToggleLyricsSources,
+        });
+
+        self.lyrics_src_rows.clear();
+        if !self.lyrics_sources_open {
+            return;
+        }
+
+        let panel = RectF {
+            x: stage.x + 4.0,
+            y: stage.y + 4.0,
+            w: stage.w - 8.0,
+            h: stage.h - 8.0,
+        };
+        r.fill_rounded_rect(
+            panel.x,
+            panel.y,
+            panel.w,
+            panel.h,
+            12.0,
+            Rgba::new(0.08, 0.09, 0.12, 0.93),
+        );
+        r.draw_rounded_rect(
+            panel.x,
+            panel.y,
+            panel.w,
+            panel.h,
+            12.0,
+            1.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.18),
+        );
+        r.draw_text(
+            tr.lyrics_sources_title,
+            panel.x + 10.0,
+            panel.y + 3.0,
+            panel.w - 20.0,
+            13.0,
+            family,
+            8.5 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.60),
+            TextAlign::Left,
+            crisp,
+        );
+
+        let order = self.config.lyrics_source_order.clone();
+        let n = order.len().max(1) as f32;
+        let row_h = ((panel.h - 20.0) / n).clamp(18.0, 30.0);
+        for (i, id) in order.iter().enumerate() {
+            let row = RectF {
+                x: panel.x + 6.0,
+                y: panel.y + 18.0 + i as f32 * row_h,
+                w: panel.w - 12.0,
+                h: row_h - 3.0,
+            };
+            let dragging = self.lyrics_src_drag == Some(i);
+            let rhov = row.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(
+                row.x,
+                row.y,
+                row.w,
+                row.h,
+                8.0,
+                Rgba::new(
+                    accent.r,
+                    accent.g,
+                    accent.b,
+                    if dragging {
+                        0.34
+                    } else if rhov {
+                        0.22
+                    } else if i == 0 {
+                        0.14
+                    } else {
+                        0.07
+                    },
+                ),
+            );
+            let st = self.lyrics_sources.iter().find(|s| s.id == *id);
+            let (status, col) = match st {
+                Some(s) if s.found && s.word_synced => (tr.lyrics_src_word, accent),
+                Some(s) if s.found => (tr.lyrics_src_lines, Rgba::new(1.0, 1.0, 1.0, 0.78)),
+                Some(_) => (tr.lyrics_src_none, Rgba::new(1.0, 1.0, 1.0, 0.40)),
+                None => (tr.lyrics_src_checking, Rgba::new(1.0, 1.0, 1.0, 0.40)),
+            };
+            r.draw_text(
+                lyrics_source_name(id),
+                row.x + 10.0,
+                row.y,
+                row.w * 0.5,
+                row.h,
+                family,
+                11.0 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.95),
+                TextAlign::Left,
+                crisp,
+            );
+            r.draw_text(
+                status,
+                row.x + row.w * 0.45,
+                row.y,
+                row.w * 0.55 - 8.0,
+                row.h,
+                family,
+                9.0 * fscale,
+                600,
+                col,
+                TextAlign::Right,
+                crisp,
+            );
+            self.lyrics_src_rows.push(row);
+        }
     }
 
     /// Opens the Ctrl+Space search bar inside the compact pill (the pill keeps its size).
@@ -9339,7 +9657,15 @@ WidgetAction::SelectSearchTab(tab) => {
                     );
                 }
                 if !self.exp_lyr_cur.lines.is_empty() {
+                    let karaoke_on = self.config.lyrics_expanded_karaoke;
                     let a = 0.44 + (0.98 - 0.44) * ease;
+                    // In karaoke mode the base line is dimmed (unsung part) and the sweep is
+                    // drawn bright on top — otherwise a white highlight on white text is invisible.
+                    let base_col = if karaoke_on {
+                        Rgba::new(1.0, 1.0, 1.0, 0.34 + 0.06 * ease)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, a)
+                    };
                     draw_wrapped_block(
                         r,
                         &self.exp_lyr_cur,
@@ -9349,12 +9675,12 @@ WidgetAction::SelectSearchTab(tab) => {
                         active_h,
                         family,
                         700,
-                        Rgba::new(1.0, 1.0, 1.0, a),
+                        base_col,
                         lyr_align,
                         crisp,
                     );
                     // Word-by-word karaoke sweep on the active line.
-                    if self.config.lyrics_expanded_karaoke {
+                    if karaoke_on {
                         let kp = self.karaoke_progress();
                         if kp > 0.002 {
                             let glow_col = Rgba::new(
@@ -9410,6 +9736,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 h: stage_h,
             };
             self.lyrics_stage_rect = Some(stage_rect);
+            self.draw_lyrics_sources(r, stage_rect, accent, family, fscale, crisp, tr);
             let song_off = self.current_song_offset();
             let stage_hov = stage_rect.contains(self.mouse_x, self.mouse_y);
             if stage_hov {
@@ -9421,7 +9748,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     } else {
                         tr.lyrics_word_sync_off
                     },
-                    stage_x + 10.0,
+                    stage_x + 34.0,
                     stage_y + 5.0,
                     120.0,
                     18.0,
@@ -15255,6 +15582,16 @@ fn draw_text_caret(
     r.fill_rounded_rect(cx, cy, 1.4, ch, 0.7, accent);
 }
 
+/// Display name of a lyric source id (sources panel).
+fn lyrics_source_name(id: &str) -> &str {
+    match id {
+        "lrclib" => "LRCLIB",
+        "netease" => "NetEase",
+        "unison" => "Unison",
+        other => other,
+    }
+}
+
 fn draw_search_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_circle(cx - 1.5, cy - 1.5, 4.4, 1.5, color);
     r.draw_line(cx + 1.8, cy + 1.8, cx + 5.8, cy + 5.8, 1.7, color);
@@ -17629,6 +17966,89 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_sweep_eases_and_ignores_small_backward_jitter() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 10.0,
+            text: "Hello world".to_string(),
+            words: vec![
+                crate::lyrics::LyricWord {
+                    start: 10.0,
+                    end: 11.0,
+                    text: "Hello ".to_string(),
+                },
+                crate::lyrics::LyricWord {
+                    start: 13.0,
+                    end: 14.0,
+                    text: "world".to_string(),
+                },
+            ],
+            word_synced: true,
+        });
+        ui.lyric_line_idx = Some(0);
+        ui.display_pos_secs = 10.5;
+        // The drawn sweep eases toward the target instead of snapping.
+        ui.advance_karaoke(0.033);
+        let first = ui.karaoke_progress();
+        assert!(first < ui.karaoke_target(), "first = {first}");
+        for _ in 0..40 {
+            ui.advance_karaoke(0.033);
+        }
+        assert!((ui.karaoke_progress() - ui.karaoke_target()).abs() < 0.02);
+        // A small backward position correction (SMTC jitter) must not rewind the highlight.
+        let before = ui.karaoke_progress();
+        ui.display_pos_secs = 10.4;
+        for _ in 0..10 {
+            ui.advance_karaoke(0.033);
+        }
+        assert!(ui.karaoke_progress() >= before - 1e-4);
+        // A big drop (a real seek) is followed.
+        ui.display_pos_secs = 13.9;
+        for _ in 0..40 {
+            ui.advance_karaoke(0.033);
+        }
+        let near_end = ui.karaoke_progress();
+        assert!(near_end > 0.85, "near_end = {near_end}");
+        ui.display_pos_secs = 10.0;
+        for _ in 0..40 {
+            ui.advance_karaoke(0.033);
+        }
+        assert!(ui.karaoke_progress() < 0.05);
+    }
+
+    #[test]
+    fn lyrics_sources_panel_opens_and_reorders_sources() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert_eq!(
+            ui.config.lyrics_source_order,
+            vec!["unison".to_string(), "lrclib".to_string(), "netease".to_string()]
+        );
+        let fx = click_action(&mut ui, WidgetAction::ToggleLyricsSources);
+        assert!(ui.lyrics_sources_open);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::ProbeLyricsSources)));
+        // Probe result lands in the panel state.
+        ui.on_lyrics_probe_update(vec![crate::lyrics::LyricsSourceStatus {
+            id: "netease".to_string(),
+            found: true,
+            word_synced: true,
+        }]);
+        assert_eq!(ui.lyrics_sources.len(), 1);
+        // Moving the last source (NetEase) to the top saves the order and re-fetches.
+        let mut fx = Vec::new();
+        ui.reorder_lyrics_source(2, 0, &mut fx);
+        assert_eq!(
+            ui.config.lyrics_source_order,
+            vec!["netease".to_string(), "unison".to_string(), "lrclib".to_string()]
+        );
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::ReloadLyrics)));
+        // Reordering to the same slot is a no-op.
+        let mut fx = Vec::new();
+        ui.reorder_lyrics_source(0, 0, &mut fx);
+        assert!(fx.is_empty());
+    }
+
+    #[test]
     fn expanded_lyrics_karaoke_setting_toggles() {
         let mut ui = make_test_ui(AppConfig::default());
         assert!(ui.config.lyrics_expanded_karaoke);
@@ -17660,20 +18080,24 @@ mod tests {
         word_synced: false,
         });
         ui.lyric_line_idx = Some(0);
-        // Halfway through the first word (6 of 11 characters are "Hello ").
+        // Sweep is weighted by estimated glyph width, not raw character count.
+        let w1 = UiState::lyric_word_weight("Hello ");
+        let w2 = UiState::lyric_word_weight("world");
+        // Halfway through the first word.
         ui.display_pos_secs = 10.5;
-        let p = ui.karaoke_progress();
-        assert!((p - 3.0 / 11.0).abs() < 0.02, "p = {p}");
+        let p = ui.karaoke_target();
+        assert!((p - (w1 * 0.5) / (w1 + w2)).abs() < 0.01, "p = {p}");
         // In the pause between the words the sweep holds still (no linear drift).
         ui.display_pos_secs = 12.0;
-        let p2 = ui.karaoke_progress();
-        assert!((p2 - 6.0 / 11.0).abs() < 0.02, "p2 = {p2}");
+        let p2 = ui.karaoke_target();
+        assert!((p2 - w1 / (w1 + w2)).abs() < 0.01, "p2 = {p2}");
+        assert!(p2 < 0.6);
         // After the last word the whole line is lit.
         ui.display_pos_secs = 14.5;
-        assert!((ui.karaoke_progress() - 1.0).abs() < 0.001);
+        assert!((ui.karaoke_target() - 1.0).abs() < 0.001);
         // Before the first word nothing is lit.
         ui.display_pos_secs = 9.5;
-        assert!(ui.karaoke_progress() < 0.001);
+        assert!(ui.karaoke_target() < 0.001);
     }
 
     #[test]
