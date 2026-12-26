@@ -173,6 +173,7 @@ pub enum WidgetAction {
     SetLyricsTransition(&'static str),
     ToggleLyricsExpandedKaraoke,
     SetLyricsKaraokeStyle(&'static str),
+    SetLyricsKaraokeSpeed(&'static str),
     ToggleLyricsSources,
     ToggleAutoBtLyricsOffset,
     NudgeSongLyricOffset(f32),
@@ -1276,18 +1277,31 @@ impl UiState {
         }
     }
 
-    /// The word the sweep is on right now, for the "Pop" karaoke style: its text, its weight
-    /// range inside the line and a scale that rises quickly at the word's start and eases back
-    /// to 1.0 by its end (driven by the same smoothed sweep progress as the highlight).
-    fn karaoke_lift_fx(&self) -> Option<KaraokeWordFx<'_>> {
+    /// How long a "Lift" word animation lasts at the chosen speed (seconds).
+    fn karaoke_lift_secs(&self) -> f64 {
+        match self.config.lyrics_karaoke_speed.as_str() {
+            "fast" => KARAOKE_LIFT_MIN_SECS * 0.6,
+            "slow" => KARAOKE_LIFT_MIN_SECS * 1.5,
+            _ => KARAOKE_LIFT_MIN_SECS,
+        }
+    }
+
+    /// Every word whose "Lift" animation is still running, so several can move at once.
+    /// The envelope is timed by the clock — at least `KARAOKE_LIFT_MIN_SECS` per word — so a
+    /// short word does not shake the whole scale/lift/glow in a few hundred milliseconds.
+    fn karaoke_lift_fxs(&self) -> Vec<KaraokeWordFx<'_>> {
         // "pop" was the previous name of this style in a saved config.
         if !matches!(self.config.lyrics_karaoke_style.as_str(), "lift" | "pop") {
-            return None;
+            return Vec::new();
         }
-        let idx = self.lyric_line_idx?;
-        let line = self.lyrics.lines.get(idx)?;
+        let Some(idx) = self.lyric_line_idx else {
+            return Vec::new();
+        };
+        let Some(line) = self.lyrics.lines.get(idx) else {
+            return Vec::new();
+        };
         if line.words.is_empty() {
-            return None;
+            return Vec::new();
         }
         let total: f32 = line
             .words
@@ -1295,34 +1309,41 @@ impl UiState {
             .map(|w| Self::lyric_word_weight(&w.text))
             .sum();
         if total <= 0.0 {
-            return None;
+            return Vec::new();
         }
-        let p = self.karaoke_shown.clamp(0.0, 1.0);
+        let eff_pos = (self.display_pos_secs
+            - (crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset()))
+        .max(0.0);
+        let min_secs = self.karaoke_lift_secs();
+        let mut out: Vec<KaraokeWordFx<'_>> = Vec::new();
         let mut acc = 0.0f32;
         for (wi, w) in line.words.iter().enumerate() {
             let ww = Self::lyric_word_weight(&w.text);
             let (p0, p1) = (acc / total, (acc + ww) / total);
             acc += ww;
-            if p >= p0 && p < p1 {
-                let t = ((p - p0) / (p1 - p0).max(0.0001)).clamp(0.0, 1.0);
-                let (scale, lift_em, glow) = karaoke_lift_env(t);
-                let text = w.text.trim();
-                let occurrence = line.words[..wi]
-                    .iter()
-                    .filter(|o| o.text.trim() == text)
-                    .count();
-                return Some(KaraokeWordFx {
-                    text,
-                    occurrence,
-                    p0,
-                    p1,
-                    scale,
-                    lift_em,
-                    glow,
-                });
+            let dur = (w.end - w.start).max(min_secs);
+            let elapsed = eff_pos - w.start;
+            if elapsed < 0.0 || elapsed >= dur {
+                continue;
             }
+            let t = (elapsed / dur) as f32;
+            let (scale, lift_em, glow) = karaoke_lift_env(t);
+            let text = w.text.trim();
+            let occurrence = line.words[..wi]
+                .iter()
+                .filter(|o| o.text.trim() == text)
+                .count();
+            out.push(KaraokeWordFx {
+                text,
+                occurrence,
+                p0,
+                p1,
+                scale,
+                lift_em,
+                glow,
+            });
         }
-        None
+        out
     }
 
     /// Advances the smoothed karaoke sweep toward its target (called every tick).
@@ -3245,6 +3266,11 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 WidgetAction::SetLyricsKaraokeStyle(style) => {
                     self.config.lyrics_karaoke_style = style.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                    self.dirty = true;
+                }
+                WidgetAction::SetLyricsKaraokeSpeed(speed) => {
+                    self.config.lyrics_karaoke_speed = speed.to_string();
                     effects.push(UiEffect::SaveConfig);
                     self.dirty = true;
                 }
@@ -6367,7 +6393,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            let pop_fx = self.karaoke_lift_fx();
+                            let lift_fx = self.karaoke_lift_fxs();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -6381,7 +6407,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                pop_fx.as_ref(),
+                                &lift_fx,
                             );
                         }
                     }
@@ -9804,7 +9830,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
-                            let pop_fx = self.karaoke_lift_fx();
+                            let lift_fx = self.karaoke_lift_fxs();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -9818,7 +9844,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                pop_fx.as_ref(),
+                                &lift_fx,
                             );
                         }
                     }
@@ -13019,6 +13045,42 @@ WidgetAction::SelectSearchTab(tab) => {
                                 tr.karaoke_style_lift,
                                 kstyle == "lift" || kstyle == "pop",
                                 WidgetAction::SetLyricsKaraokeStyle("lift"),
+                            ),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // How long the Lift word animation lasts (it used to run inside the word,
+                    // so a 0.2s word finished the whole envelope in a blink).
+                    let kspeed = self.config.lyrics_karaoke_speed.clone();
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_karaoke_speed_title,
+                        tr.lyrics_karaoke_speed_sub,
+                        &[
+                            (
+                                tr.karaoke_speed_fast,
+                                kspeed == "fast",
+                                WidgetAction::SetLyricsKaraokeSpeed("fast"),
+                            ),
+                            (
+                                tr.karaoke_speed_normal,
+                                kspeed != "fast" && kspeed != "slow",
+                                WidgetAction::SetLyricsKaraokeSpeed("normal"),
+                            ),
+                            (
+                                tr.karaoke_speed_slow,
+                                kspeed == "slow",
+                                WidgetAction::SetLyricsKaraokeSpeed("slow"),
                             ),
                         ],
                         accent,
@@ -16874,6 +16936,11 @@ pub struct KaraokeWordFx<'a> {
     pub glow: f32,
 }
 
+/// Shortest time a "Lift" word animation lasts (seconds). AMLL uses `max(1000ms, word length)`
+/// for the same reason: a 0.2s word would otherwise finish the whole scale/lift/glow envelope
+/// in a blink and read as a fast shake.
+const KARAOKE_LIFT_MIN_SECS: f64 = 1.0;
+
 /// Per-syllable envelope for the "Lift" style, following the curves used by the
 /// beautiful-lyrics renderer (SyllableVocals): a scale that grows from 0.95 to 1.025 and
 /// settles at 1.0, a small upward drift, and a glow that rises fast, holds, then fades.
@@ -16967,7 +17034,7 @@ fn draw_wrapped_block_karaoke(
     align: TextAlign,
     crisp: bool,
     progress: f32,
-    fx: Option<&KaraokeWordFx>,
+    fx: &[KaraokeWordFx],
 ) {
     let count = block.lines.len();
     if count == 0 || w <= 2.0 || color.a <= 0.01 {
@@ -16994,15 +17061,16 @@ fn draw_wrapped_block_karaoke(
     } else {
         y + (h - line_h * count as f32) * 0.5
     };
-    // Which wrapped line holds the active word (only when it does not wrap).
-    let lift_line = fx.and_then(|fx| {
-        if fx.text.is_empty() {
-            return None;
-        }
-        let (li, _, _) = karaoke_progress_point(block, w, fx.p0);
-        let (li2, _, _) = karaoke_progress_point(block, w, fx.p1);
-        (li == li2).then_some(li)
-    });
+    // Which wrapped line holds each animating word (skipped when the word wraps).
+    let fx_lines: Vec<(usize, &KaraokeWordFx)> = fx
+        .iter()
+        .filter(|f| !f.text.is_empty())
+        .filter_map(|f| {
+            let (li, _, _) = karaoke_progress_point(block, w, f.p0);
+            let (li2, _, _) = karaoke_progress_point(block, w, f.p1);
+            (li == li2).then_some((li, f))
+        })
+        .collect();
 
     for (i, (line, &raw_lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
         let lw = raw_lw.min(w).max(1.0);
@@ -17035,42 +17103,66 @@ fn draw_wrapped_block_karaoke(
         // Soft leading edge: solid up to the sweep point, then fading out over half a line.
         let fade = (line_h * 0.5).max(2.0);
         let lit_x = line_left + sub_lit;
-        // "Lift" style: the active word is drawn on its own (never on top of itself) so it can
-        // scale, lift and glow — the rest of the line is drawn as plain prefix / suffix pieces.
-        let mut handled = false;
-        if let Some(f) = fx.filter(|_| lift_line == Some(i)) {
-            if let Some((cs, ce)) = find_word_span(line, f.text, f.occurrence) {
-                let pre = &line[..cs];
-                let word = &line[cs..ce];
-                let suf = &line[ce..];
-                let pre_w = if pre.is_empty() {
-                    0.0
-                } else {
-                    r.measure_text_width(pre, family, sz, weight)
-                };
-                let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
-                let suf_w = if suf.is_empty() {
-                    0.0
-                } else {
-                    r.measure_text_width(suf, family, sz, weight)
-                };
-                if !pre.is_empty() && line_left < lit_x {
-                    r.draw_text_hgradient(
-                        pre,
-                        line_left,
-                        text_y,
-                        pre_w + 8.0,
-                        text_h,
-                        family,
-                        sz,
-                        weight,
-                        color,
-                        TextAlign::Left,
-                        lit_x,
-                        fade,
-                    );
+        // "Lift" style: every word whose animation is still running is drawn on its own
+        // (prefix / word / suffix pieces) so a word is never drawn twice, and several words can
+        // move at once — the envelope is timed by the clock, not by the sweep across the word.
+        let mut segs: Vec<(usize, usize, &KaraokeWordFx)> = Vec::new();
+        for (li, f) in fx_lines.iter() {
+            if *li != i {
+                continue;
+            }
+            let count_in_line = line.matches(f.text).count().max(1);
+            let occ = f.occurrence.min(count_in_line - 1);
+            if let Some((cs, ce)) = find_word_span(line, f.text, occ) {
+                segs.push((cs, ce, f));
+            }
+        }
+        segs.sort_by_key(|sg| sg.0);
+        if segs.is_empty() {
+            r.draw_text_hgradient(
+                line,
+                draw_x,
+                text_y,
+                box_w,
+                text_h,
+                family,
+                sz,
+                weight,
+                color,
+                align,
+                lit_x,
+                fade,
+            );
+        } else {
+            let mut cursor = 0usize;
+            for (cs, ce, f) in segs {
+                if cs < cursor {
+                    continue;
                 }
-                let wx = line_left + pre_w;
+                if cs > cursor {
+                    let gap = &line[cursor..cs];
+                    let gx = line_left + r.measure_text_width(&line[..cursor], family, sz, weight);
+                    if gx < lit_x {
+                        let gw = r.measure_text_width(gap, family, sz, weight);
+                        r.draw_text_hgradient(
+                            gap,
+                            gx,
+                            text_y,
+                            gw + 8.0,
+                            text_h,
+                            family,
+                            sz,
+                            weight,
+                            color,
+                            TextAlign::Left,
+                            lit_x,
+                            fade,
+                        );
+                    }
+                }
+                let word = &line[cs..ce];
+                let wx = line_left + r.measure_text_width(&line[..cs], family, sz, weight);
+                let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
                 if wx < lit_x {
                     let dy_px = f.lift_em * sz;
                     let pivot_x = wx + word_w * 0.5;
@@ -17114,13 +17206,18 @@ fn draw_wrapped_block_karaoke(
                         pivot_y,
                     );
                 }
-                let sx = wx + word_w;
-                if !suf.is_empty() && sx < lit_x {
+                cursor = ce;
+            }
+            if cursor < line.len() {
+                let suf = &line[cursor..];
+                let sx = line_left + r.measure_text_width(&line[..cursor], family, sz, weight);
+                if sx < lit_x {
+                    let sw = r.measure_text_width(suf, family, sz, weight);
                     r.draw_text_hgradient(
                         suf,
                         sx,
                         text_y,
-                        suf_w + 8.0,
+                        sw + 8.0,
                         text_h,
                         family,
                         sz,
@@ -17131,24 +17228,7 @@ fn draw_wrapped_block_karaoke(
                         fade,
                     );
                 }
-                handled = true;
             }
-        }
-        if !handled {
-            r.draw_text_hgradient(
-                line,
-                draw_x,
-                text_y,
-                box_w,
-                text_h,
-                family,
-                sz,
-                weight,
-                color,
-                align,
-                lit_x,
-                fade,
-            );
         }
         let _ = (clip_y, clip_h, crisp);
     }
@@ -17541,6 +17621,14 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         title: |t| t.lyrics_exp_karaoke_title,
         subtitle: |t| t.lyrics_exp_karaoke_sub,
         keywords: "karaoke word by word lyrics page expanded tu tung tu",
+    },
+    SettingsCatalogItem {
+        id: "lyrics_karaoke_speed",
+        tab: StudioTab::Island,
+        scroll_y: 735.0,
+        title: |t| t.lyrics_karaoke_speed_title,
+        subtitle: |t| t.lyrics_karaoke_speed_sub,
+        keywords: "karaoke speed animation slow fast lift toc do nhanh cham",
     },
     SettingsCatalogItem {
         id: "lyrics_karaoke_style",
@@ -18375,7 +18463,7 @@ mod tests {
     }
 
     #[test]
-    fn karaoke_lift_fx_targets_the_sung_word_with_its_envelope() {
+    fn karaoke_lift_fx_runs_on_the_clock_with_a_minimum_duration() {
         let cfg = AppConfig {
             lyrics_karaoke_style: "lift".to_string(),
             ..Default::default()
@@ -18389,43 +18477,67 @@ mod tests {
             app_ram_mb: 10.0,
         };
         let mut ui = UiState::new(cfg, hw);
+        // A short word (0.3s) followed straight away by a longer one.
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 10.0,
             text: "Hello world".to_string(),
             words: vec![
                 crate::lyrics::LyricWord {
                     start: 10.0,
-                    end: 11.0,
+                    end: 10.3,
                     text: "Hello ".to_string(),
                 },
                 crate::lyrics::LyricWord {
-                    start: 13.0,
-                    end: 14.0,
+                    start: 10.3,
+                    end: 11.0,
                     text: "world".to_string(),
                 },
             ],
             word_synced: true,
         });
         ui.lyric_line_idx = Some(0);
-        let w1 = UiState::lyric_word_weight("Hello ");
-        let w2 = UiState::lyric_word_weight("world");
-        let total = w1 + w2;
-        // 70% into the first word → scale peak.
-        ui.karaoke_shown = w1 * 0.7 / total;
-        let fx = ui.karaoke_lift_fx().expect("lift word");
-        assert_eq!(fx.text, "Hello");
-        assert_eq!(fx.occurrence, 0);
-        assert!((fx.scale - 1.025).abs() < 0.01, "scale = {}", fx.scale);
-        assert!(fx.glow > 0.7, "glow = {}", fx.glow);
-        assert!(fx.lift_em < 0.0);
-        // At the very start of the second word the scale is back down.
-        ui.karaoke_shown = (w1 + w2 * 0.02) / total;
-        let fx = ui.karaoke_lift_fx().expect("lift word");
-        assert_eq!(fx.text, "world");
-        assert!(fx.scale < 0.98, "scale = {}", fx.scale);
+        // At the word's start: scale 0.95, glow 0.
+        ui.display_pos_secs = 10.0;
+        let fx = ui.karaoke_lift_fxs();
+        assert_eq!(fx.len(), 1);
+        assert_eq!(fx[0].text, "Hello");
+        assert!((fx[0].scale - 0.95).abs() < 0.01, "scale = {}", fx[0].scale);
+        assert!(fx[0].glow < 0.01);
+        // 0.45s in (the word itself is only 0.3s long): still animating, because the envelope
+        // lasts at least KARAOKE_LIFT_MIN_SECS (1.0s) — t = 0.45.
+        ui.display_pos_secs = 10.45;
+        let fx = ui.karaoke_lift_fxs();
+        assert_eq!(fx.len(), 2, "both words animate at once");
+        assert_eq!(fx[0].text, "Hello");
+        assert!(fx[0].scale > 0.99 && fx[0].scale < 1.02, "scale = {}", fx[0].scale);
+        assert_eq!(fx[1].text, "world");
+        // The second word started 0.15s ago → t = 0.15 → still under 1.0 and glowing.
+        assert!(fx[1].scale < 0.99, "scale = {}", fx[1].scale);
+        assert!(fx[1].glow > 0.9, "glow = {}", fx[1].glow);
+        // 1.1s after a word started its animation is over, the next one is still running.
+        ui.display_pos_secs = 11.1;
+        let fx = ui.karaoke_lift_fxs();
+        assert!(fx.iter().all(|f| f.text != "Hello"), "Hello finished");
+        assert!(fx.iter().any(|f| f.text == "world"));
+        // Well past the line: nothing animates.
+        ui.display_pos_secs = 14.0;
+        assert!(ui.karaoke_lift_fxs().is_empty());
         // The soft style has no lift effect.
+        ui.display_pos_secs = 10.45;
         ui.config.lyrics_karaoke_style = "soft".to_string();
-        assert!(ui.karaoke_lift_fx().is_none());
+        assert!(ui.karaoke_lift_fxs().is_empty());
+    }
+
+    #[test]
+    fn karaoke_speed_setting_changes_the_lift_duration() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert!((ui.karaoke_lift_secs() - 1.0).abs() < 0.001);
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("fast"));
+        assert!((ui.karaoke_lift_secs() - 0.6).abs() < 0.001);
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("slow"));
+        assert!((ui.karaoke_lift_secs() - 1.5).abs() < 0.001);
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("normal"));
+        assert!((ui.karaoke_lift_secs() - 1.0).abs() < 0.001);
     }
 
     #[test]
