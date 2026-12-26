@@ -172,7 +172,7 @@ pub enum WidgetAction {
     SetLyricsAlign(&'static str),
     SetLyricsTransition(&'static str),
     ToggleLyricsExpandedKaraoke,
-    ToggleLyricsWordGlow,
+    SetLyricsKaraokeStyle(&'static str),
     ToggleLyricsSources,
     ToggleAutoBtLyricsOffset,
     NudgeSongLyricOffset(f32),
@@ -1274,6 +1274,51 @@ impl UiState {
         } else {
             t
         }
+    }
+
+    /// The word the sweep is on right now, for the "Pop" karaoke style: its text, its weight
+    /// range inside the line and a scale that rises quickly at the word's start and eases back
+    /// to 1.0 by its end (driven by the same smoothed sweep progress as the highlight).
+    fn karaoke_pop_fx(&self) -> Option<KaraokeWordFx<'_>> {
+        if self.config.lyrics_karaoke_style != "pop" {
+            return None;
+        }
+        let idx = self.lyric_line_idx?;
+        let line = self.lyrics.lines.get(idx)?;
+        if line.words.is_empty() {
+            return None;
+        }
+        let total: f32 = line
+            .words
+            .iter()
+            .map(|w| Self::lyric_word_weight(&w.text))
+            .sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let p = self.karaoke_shown.clamp(0.0, 1.0);
+        let mut acc = 0.0f32;
+        for w in &line.words {
+            let ww = Self::lyric_word_weight(&w.text);
+            let (p0, p1) = (acc / total, (acc + ww) / total);
+            acc += ww;
+            if p >= p0 && p < p1 {
+                let t = ((p - p0) / (p1 - p0).max(0.0001)).clamp(0.0, 1.0);
+                let k = if t < 0.18 {
+                    t / 0.18
+                } else {
+                    (1.0 - (t - 0.18) / 0.82).max(0.0)
+                };
+                let scale = 1.0 + 0.10 * k * k;
+                return Some(KaraokeWordFx {
+                    text: w.text.trim(),
+                    p0,
+                    p1,
+                    scale,
+                });
+            }
+        }
+        None
     }
 
     /// Advances the smoothed karaoke sweep toward its target (called every tick).
@@ -3192,9 +3237,10 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.lyric_scroll_px = 0.0;
                     effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ToggleLyricsWordGlow => {
-                    self.config.lyrics_word_glow = !self.config.lyrics_word_glow;
+                WidgetAction::SetLyricsKaraokeStyle(style) => {
+                    self.config.lyrics_karaoke_style = style.to_string();
                     effects.push(UiEffect::SaveConfig);
+                    self.dirty = true;
                 }
                 WidgetAction::ToggleLyricsSources => {
                     self.lyrics_sources_open = !self.lyrics_sources_open;
@@ -6315,6 +6361,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
+                            let pop_fx = self.karaoke_pop_fx();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -6328,7 +6375,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                self.config.lyrics_word_glow,
+                                pop_fx.as_ref(),
                             );
                         }
                     }
@@ -9713,6 +9760,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
+                            let pop_fx = self.karaoke_pop_fx();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -9726,7 +9774,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                self.config.lyrics_word_glow,
+                                pop_fx.as_ref(),
                             );
                         }
                     }
@@ -12906,19 +12954,29 @@ WidgetAction::SelectSearchTab(tab) => {
                         crisp,
                     );
 
-                    // Glow/pop on the word being sung (karaoke).
-                    let word_glow = self.config.lyrics_word_glow;
-                    y = self.draw_toggle_row(
+                    // Karaoke animation style: Soft (feathered sweep) or Pop (word pops + glow).
+                    let kstyle = self.config.lyrics_karaoke_style.clone();
+                    y = self.draw_pills_row(
                         r,
                         inner_x,
                         y,
                         row_w,
                         view_y,
                         view_h,
-                        tr.lyrics_word_glow_title,
-                        tr.lyrics_word_glow_sub,
-                        word_glow,
-                        WidgetAction::ToggleLyricsWordGlow,
+                        tr.lyrics_karaoke_style_title,
+                        tr.lyrics_karaoke_style_sub,
+                        &[
+                            (
+                                tr.karaoke_style_soft,
+                                kstyle != "pop",
+                                WidgetAction::SetLyricsKaraokeStyle("soft"),
+                            ),
+                            (
+                                tr.karaoke_style_pop,
+                                kstyle == "pop",
+                                WidgetAction::SetLyricsKaraokeStyle("pop"),
+                            ),
+                        ],
                         accent,
                         family,
                         fscale,
@@ -16737,6 +16795,43 @@ fn draw_wrapped_block(
     }
 }
 
+/// The word being sung right now, for the "Pop" karaoke style: its text, its weight range
+/// inside the line and its current scale (1.0 = normal).
+pub struct KaraokeWordFx<'a> {
+    pub text: &'a str,
+    pub p0: f32,
+    pub p1: f32,
+    pub scale: f32,
+}
+
+/// Maps a karaoke progress fraction to (wrapped line index, x offset inside the line, line width).
+fn karaoke_progress_point(block: &WrappedBlock, w: f32, progress: f32) -> (usize, f32, f32) {
+    let count = block.lines.len();
+    if count == 0 {
+        return (0, 0.0, 0.0);
+    }
+    let total_w: f32 = block
+        .widths
+        .iter()
+        .copied()
+        .map(|lw| lw.min(w).max(1.0))
+        .sum();
+    if total_w <= 1.0 {
+        return (0, 0.0, 0.0);
+    }
+    let mut rem = total_w * progress.clamp(0.0, 1.0);
+    for (i, &raw_lw) in block.widths.iter().enumerate() {
+        let lw = raw_lw.min(w).max(1.0);
+        if rem <= lw {
+            return (i, rem, lw);
+        }
+        rem -= lw;
+    }
+    let last = count - 1;
+    let lw = block.widths[last].min(w).max(1.0);
+    (last, lw, lw)
+}
+
 /// Draws a sequential line-by-line karaoke highlight overlay across a wrapped lyric block:
 /// sweeps sub-line 0 left-to-right from 0%→100% FIRST, then sub-line 1, then sub-line 2...
 ///
@@ -16757,7 +16852,7 @@ fn draw_wrapped_block_karaoke(
     align: TextAlign,
     crisp: bool,
     progress: f32,
-    soft_edge: bool,
+    fx: Option<&KaraokeWordFx>,
 ) {
     let count = block.lines.len();
     if count == 0 || w <= 2.0 || color.a <= 0.01 {
@@ -16784,6 +16879,15 @@ fn draw_wrapped_block_karaoke(
     } else {
         y + (h - line_h * count as f32) * 0.5
     };
+    // Where the "Pop" word sits inside the wrapped block (only when it does not wrap).
+    let pop_word = fx.and_then(|fx| {
+        if fx.scale <= 1.002 || fx.text.is_empty() {
+            return None;
+        }
+        let (li, x0, _) = karaoke_progress_point(block, w, fx.p0);
+        let (li2, x1, _) = karaoke_progress_point(block, w, fx.p1);
+        (li == li2 && x1 > x0 + 0.5).then_some((li, x0, x1))
+    });
 
     for (i, (line, &raw_lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
         let lw = raw_lw.min(w).max(1.0);
@@ -16813,40 +16917,71 @@ fn draw_wrapped_block_karaoke(
         } else {
             (dy - 2.0, line_h + 4.0, dy - 2.0, line_h + 4.0)
         };
-        if soft_edge {
-            // Soft leading edge: solid up to the sweep point, then fading out over half a line.
-            let fade = (line_h * 0.5).max(2.0);
-            r.draw_text_hgradient(
-                line,
-                draw_x,
-                text_y,
-                box_w,
-                text_h,
-                family,
-                sz,
-                weight,
-                color,
-                align,
-                line_left + sub_lit,
-                fade,
-            );
-        } else {
-            r.push_rect_clip(line_left, clip_y, sub_lit, clip_h);
-            r.draw_text(
-                line,
-                draw_x,
-                text_y,
-                box_w,
-                text_h,
-                family,
-                sz,
-                weight,
-                color,
-                align,
-                crisp,
-            );
-            r.pop_rect_clip();
+        // Soft leading edge: solid up to the sweep point, then fading out over half a line.
+        let fade = (line_h * 0.5).max(2.0);
+        r.draw_text_hgradient(
+            line,
+            draw_x,
+            text_y,
+            box_w,
+            text_h,
+            family,
+            sz,
+            weight,
+            color,
+            align,
+            line_left + sub_lit,
+            fade,
+        );
+        // "Pop" style: the word being sung scales up (with a soft bloom behind it), drawn with
+        // the same gradient so only its lit part shows.
+        if let Some((pli, px0, px1)) = pop_word {
+            if pli == i {
+                if let Some(fx) = fx {
+                    let wx = line_left + px0;
+                    let ww = (px1 - px0).max(4.0);
+                    let pivot_x = wx + ww * 0.5;
+                    let pivot_y = text_y + text_h * 0.5;
+                    let lit_x = line_left + sub_lit;
+                    let bloom = Rgba::new(color.r, color.g, color.b, color.a * 0.30);
+                    r.draw_text_hgradient_scaled(
+                        fx.text,
+                        wx,
+                        text_y,
+                        ww + 32.0,
+                        text_h,
+                        family,
+                        sz,
+                        weight,
+                        bloom,
+                        TextAlign::Left,
+                        lit_x,
+                        fade,
+                        fx.scale * 1.07,
+                        pivot_x,
+                        pivot_y,
+                    );
+                    r.draw_text_hgradient_scaled(
+                        fx.text,
+                        wx,
+                        text_y,
+                        ww + 32.0,
+                        text_h,
+                        family,
+                        sz,
+                        weight,
+                        color,
+                        TextAlign::Left,
+                        lit_x,
+                        fade,
+                        fx.scale,
+                        pivot_x,
+                        pivot_y,
+                    );
+                }
+            }
         }
+        let _ = (clip_y, clip_h, crisp);
     }
 }
 
@@ -17239,12 +17374,12 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "karaoke word by word lyrics page expanded tu tung tu",
     },
     SettingsCatalogItem {
-        id: "lyrics_word_glow",
+        id: "lyrics_karaoke_style",
         tab: StudioTab::Island,
         scroll_y: 690.0,
-        title: |t| t.lyrics_word_glow_title,
-        subtitle: |t| t.lyrics_word_glow_sub,
-        keywords: "glow word karaoke pop highlight sang tu tung tu",
+        title: |t| t.lyrics_karaoke_style_title,
+        subtitle: |t| t.lyrics_karaoke_style_sub,
+        keywords: "karaoke animation style soft pop glow scale word hieu ung tu tung tu",
     },
     SettingsCatalogItem {
         id: "spotify_auth",
@@ -18043,6 +18178,84 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_pop_fx_scales_the_sung_word_and_returns_to_normal() {
+        let cfg = AppConfig {
+            lyrics_karaoke_style: "pop".to_string(),
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 10.0,
+            text: "Hello world".to_string(),
+            words: vec![
+                crate::lyrics::LyricWord {
+                    start: 10.0,
+                    end: 11.0,
+                    text: "Hello ".to_string(),
+                },
+                crate::lyrics::LyricWord {
+                    start: 13.0,
+                    end: 14.0,
+                    text: "world".to_string(),
+                },
+            ],
+            word_synced: true,
+        });
+        ui.lyric_line_idx = Some(0);
+        let w1 = UiState::lyric_word_weight("Hello ");
+        let w2 = UiState::lyric_word_weight("world");
+        let total = w1 + w2;
+        // Half way up the quick rise (9% of the word).
+        ui.karaoke_shown = w1 * 0.09 / total;
+        let fx = ui.karaoke_pop_fx().expect("pop word");
+        assert_eq!(fx.text, "Hello");
+        assert!(fx.scale > 1.02 && fx.scale < 1.10, "scale = {}", fx.scale);
+        // Peak at 18% of the word.
+        ui.karaoke_shown = w1 * 0.18 / total;
+        let fx = ui.karaoke_pop_fx().expect("pop word");
+        assert!((fx.scale - 1.10).abs() < 0.005, "scale = {}", fx.scale);
+        // Back to normal by the end of the word.
+        ui.karaoke_shown = w1 * 0.98 / total;
+        let fx = ui.karaoke_pop_fx().expect("pop word");
+        assert!(fx.scale < 1.01, "scale = {}", fx.scale);
+        // Second word gets its own pop.
+        ui.karaoke_shown = (w1 + w2 * 0.18) / total;
+        let fx = ui.karaoke_pop_fx().expect("pop word");
+        assert_eq!(fx.text, "world");
+        assert!((fx.scale - 1.10).abs() < 0.005, "scale = {}", fx.scale);
+        // The soft style has no pop.
+        ui.config.lyrics_karaoke_style = "soft".to_string();
+        assert!(ui.karaoke_pop_fx().is_none());
+    }
+
+    #[test]
+    fn karaoke_progress_point_maps_progress_across_wrapped_lines() {
+        let block = WrappedBlock {
+            lines: vec!["ab".to_string(), "cd".to_string()],
+            widths: vec![100.0, 100.0],
+            fit_sz: 12.0,
+        };
+        let (li, x, lw) = karaoke_progress_point(&block, 100.0, 0.25);
+        assert_eq!(li, 0);
+        assert!((x - 50.0).abs() < 0.01);
+        assert!((lw - 100.0).abs() < 0.01);
+        let (li, x, _) = karaoke_progress_point(&block, 100.0, 0.75);
+        assert_eq!(li, 1);
+        assert!((x - 50.0).abs() < 0.01);
+        let (li, x, _) = karaoke_progress_point(&block, 100.0, 1.0);
+        assert_eq!(li, 1);
+        assert!((x - 100.0).abs() < 0.01);
+    }
+
+    #[test]
     fn karaoke_sweep_eases_and_ignores_small_backward_jitter() {
         let mut ui = make_test_ui(AppConfig::default());
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
@@ -18155,13 +18368,13 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_word_glow_setting_toggles() {
+    fn karaoke_style_setting_switches_between_soft_and_pop() {
         let mut ui = make_test_ui(AppConfig::default());
-        assert!(ui.config.lyrics_word_glow);
-        let _ = click_action(&mut ui, WidgetAction::ToggleLyricsWordGlow);
-        assert!(!ui.config.lyrics_word_glow);
-        let _ = click_action(&mut ui, WidgetAction::ToggleLyricsWordGlow);
-        assert!(ui.config.lyrics_word_glow);
+        assert_eq!(ui.config.lyrics_karaoke_style, "soft");
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeStyle("pop"));
+        assert_eq!(ui.config.lyrics_karaoke_style, "pop");
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeStyle("soft"));
+        assert_eq!(ui.config.lyrics_karaoke_style, "soft");
     }
 
     #[test]

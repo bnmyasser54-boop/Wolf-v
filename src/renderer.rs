@@ -2411,6 +2411,57 @@ impl NativeRenderer {
             });
         }
     }
+
+    /// Same as `draw_text_hgradient`, scaled about a pivot (the karaoke "Pop" word).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_hgradient_scaled(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        lit_x: f32,
+        fade_w: f32,
+        scale: f32,
+        pivot_x: f32,
+        pivot_y: f32,
+    ) {
+        if (scale - 1.0).abs() < 0.002 {
+            self.draw_text_hgradient(
+                text, x, y, w, h, family, size, weight, color, align, lit_x, fade_w,
+            );
+            return;
+        }
+        let mut old = Matrix3x2::default();
+        unsafe {
+            self.dc.GetTransform(&mut old);
+        }
+        let tx = pivot_x * (1.0 - scale);
+        let ty = pivot_y * (1.0 - scale);
+        let m = Matrix3x2 {
+            M11: scale * old.M11,
+            M12: scale * old.M12,
+            M21: scale * old.M21,
+            M22: scale * old.M22,
+            M31: tx * old.M11 + ty * old.M21 + old.M31,
+            M32: tx * old.M12 + ty * old.M22 + old.M32,
+        };
+        unsafe {
+            self.dc.SetTransform(&m);
+        }
+        self.draw_text_hgradient(
+            text, x, y, w, h, family, size, weight, color, align, lit_x, fade_w,
+        );
+        unsafe {
+            self.dc.SetTransform(&old);
+        }
+    }
 }
 
 /// Detects browser fallback app icons (Chrome, Edge, Brave, Opera, Cốc Cốc):
