@@ -15917,7 +15917,6 @@ fn lyrics_source_name(id: &str) -> &str {
         "unison" => "Unison",
         "youlyplus" => "YouLyPlus",
         "betterlyrics" => "BetterLyrics",
-        "amll" => "AMLL TTML DB",
         other => other,
     }
 }
@@ -19022,8 +19021,7 @@ mod tests {
                 "lrclib".to_string(),
                 "netease".to_string(),
                 "youlyplus".to_string(),
-                "betterlyrics".to_string(),
-                "amll".to_string()
+                "betterlyrics".to_string()
             ]
         );
         let fx = click_action(&mut ui, WidgetAction::ToggleLyricsSources);
@@ -19046,8 +19044,7 @@ mod tests {
                 "unison".to_string(),
                 "lrclib".to_string(),
                 "youlyplus".to_string(),
-                "betterlyrics".to_string(),
-                "amll".to_string()
+                "betterlyrics".to_string()
             ]
         );
         assert!(fx.iter().any(|e| matches!(e, UiEffect::SaveConfig)));

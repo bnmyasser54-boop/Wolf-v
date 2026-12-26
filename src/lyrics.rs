@@ -124,9 +124,6 @@ pub const SOURCE_UNISON: &str = "unison";
 pub const SOURCE_BETTERLYRICS: &str = "betterlyrics";
 /// YouLyPlus v2 (lyricsplus.binimum.org) — per-syllable timings in JSON, no video id needed.
 pub const SOURCE_YOULYPLUS: &str = "youlyplus";
-/// AMLL TTML DB (github.com/amll-dev/amll-ttml-db) — community word-level TTML, matched by
-/// song name + artists against a cached index.
-pub const SOURCE_AMLL: &str = "amll";
 
 /// Every source id the app knows, in the default preference order.
 pub fn all_source_ids() -> Vec<&'static str> {
@@ -136,7 +133,6 @@ pub fn all_source_ids() -> Vec<&'static str> {
         SOURCE_NETEASE,
         SOURCE_YOULYPLUS,
         SOURCE_BETTERLYRICS,
-        SOURCE_AMLL,
     ]
 }
 
@@ -3264,140 +3260,6 @@ fn fetch_unison_by_video_id(
     (lines, matched_vid, true)
 }
 
-/// Where the AMLL TTML DB index is cached on disk (same folder as the lyrics cache).
-fn amll_index_path() -> std::path::PathBuf {
-    LyricsDiskCache::default_dir().join("amll-ttml-db-index.jsonl")
-}
-
-/// Reads the AMLL TTML DB index (cached on disk, refreshed weekly). Returns the JSONL text.
-fn amll_index_text(http: &mut WinHttpClient) -> Option<String> {
-    let path = amll_index_path();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        let fresh = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| now.saturating_sub(d.as_secs()) < 7 * 24 * 3600)
-            .unwrap_or(false);
-        if fresh {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if text.len() > 1024 {
-                    return Some(text);
-                }
-            }
-        }
-    }
-    let body = http
-        .get(
-            "raw.githubusercontent.com",
-            "/amll-dev/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl",
-            "Accept: application/json\r\n",
-        )
-        .ok()
-        .and_then(|(status, body)| (status == 200 && body.len() > 1024).then_some(body))?;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, &body);
-    Some(body)
-}
-
-/// Normalised comparison key for song/artist matching.
-fn amll_key(s: &str) -> String {
-    s.trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
-}
-
-/// Finds the AMLL TTML DB file for this song from the index text.
-fn amll_index_match(index: &str, title: &str, artist: &str, album: &str) -> Option<String> {
-    let want_title = amll_key(title);
-    if want_title.is_empty() {
-        return None;
-    }
-    let want_artist = amll_key(artist);
-    let want_album = amll_key(album);
-    let mut best: Option<(u8, String)> = None;
-    for line in index.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(md) = v.get("metadata").and_then(|m| m.as_array()) else {
-            continue;
-        };
-        let field = |name: &str| -> Vec<String> {
-            md.iter()
-                .find(|e| e.get(0).and_then(|k| k.as_str()) == Some(name))
-                .and_then(|e| e.get(1))
-                .and_then(|a| a.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let names = field("musicName");
-        if !names.iter().any(|n| amll_key(n) == want_title) {
-            continue;
-        }
-        let artists = field("artists");
-        let artist_hit = !want_artist.is_empty()
-            && artists.iter().any(|a| {
-                let k = amll_key(a);
-                !k.is_empty() && (want_artist.contains(&k) || k.contains(&want_artist))
-            });
-        let album_hit = !want_album.is_empty() && field("album").iter().any(|a| amll_key(a) == want_album);
-        let score = match (artist_hit, album_hit) {
-            (true, true) => 3,
-            (true, false) => 2,
-            (false, true) => 1,
-            _ => 0,
-        };
-        if score == 0 {
-            continue;
-        }
-        let Some(file) = v.get("rawLyricFile").and_then(|f| f.as_str()) else {
-            continue;
-        };
-        if best.as_ref().map(|(sc, _)| score > *sc).unwrap_or(true) {
-            best = Some((score, file.to_string()));
-        }
-    }
-    best.map(|(_, f)| f)
-}
-
-/// AMLL TTML DB — community word-level TTML, matched by song name + artists.
-fn fetch_amll_lyrics(
-    http: &mut WinHttpClient,
-    title: &str,
-    artist: &str,
-    album: &str,
-    duration_secs: f64,
-) -> Vec<LyricLine> {
-    if title.is_empty() {
-        return Vec::new();
-    }
-    let Some(index) = amll_index_text(http) else {
-        return Vec::new();
-    };
-    let Some(file) = amll_index_match(&index, title, artist, album) else {
-        return Vec::new();
-    };
-    let path = format!("/amll-dev/amll-ttml-db/main/raw-lyrics/{file}");
-    match http.get("raw.githubusercontent.com", &path, "Accept: application/xml\r\n") {
-        Ok((200, body)) => parse_ttml_lines(&body, (duration_secs >= 15.0).then_some(duration_secs)),
-        _ => Vec::new(),
-    }
-}
-
 /// Extracts TTML text from a BetterLyrics API body: either raw XML (starts with `<`) or a
 /// JSON envelope `{"ttml": "..."}`.
 fn betterlyrics_ttml(body: &str) -> String {
@@ -3629,14 +3491,6 @@ fn probe_lyrics_sources(
         word_synced: has_real_word_timing(&bl_lines),
     });
 
-    // AMLL TTML DB (community word-level TTML)
-    let amll_lines = fetch_amll_lyrics(http, &clean_title, &clean_artist, "", duration_secs);
-    out.push(LyricsSourceStatus {
-        id: SOURCE_AMLL.to_string(),
-        found: !amll_lines.is_empty(),
-        word_synced: has_real_word_timing(&amll_lines),
-    });
-
     out
 }
 
@@ -3793,9 +3647,6 @@ fn fetch_synced_lyrics(
                 &clean_album,
                 duration_secs,
             ),
-            SOURCE_AMLL => {
-                fetch_amll_lyrics(http, &clean_title, &clean_artist, &clean_album, duration_secs)
-            }
             _ => Vec::new(),
         };
         if lines.is_empty() {
@@ -4894,30 +4745,6 @@ mod tests {
         assert_eq!(sung[1].words.len(), 2);
         assert!((sung[1].words[0].start - 20.0).abs() < 0.01);
         assert!(sung[1].words[1].end > sung[1].words[0].end);
-    }
-
-    #[test]
-    fn amll_index_matches_title_and_artist() {
-        let index = r#"{"metadata":[["album",["Idol"]],["artists",["YOASOBI"]],["musicName",["Idol"]],["ncmMusicId",["2048982668"]]],"rawLyricFile":"a.ttml"}
-{"metadata":[["album",["Other"]],["artists",["Someone"]],["musicName",["Idol"]],["ncmMusicId",["1"]]],"rawLyricFile":"b.ttml"}"#;
-        // Title + artist match wins.
-        assert_eq!(
-            amll_index_match(index, "Idol", "YOASOBI", "").as_deref(),
-            Some("a.ttml")
-        );
-        // Case and punctuation are ignored.
-        assert_eq!(
-            amll_index_match(index, "  IDOL ", "yoasobi", "idol").as_deref(),
-            Some("a.ttml")
-        );
-        // Same title, artist unknown: the album decides.
-        assert_eq!(
-            amll_index_match(index, "Idol", "Nobody", "Other").as_deref(),
-            Some("b.ttml")
-        );
-        // No artist and no album match → no guess.
-        assert_eq!(amll_index_match(index, "Idol", "Nobody", ""), None);
-        assert_eq!(amll_index_match(index, "Unknown", "YOASOBI", ""), None);
     }
 
     #[test]
