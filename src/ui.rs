@@ -1356,9 +1356,7 @@ impl UiState {
             let cut = out.len() - MAX_LIFT_WORDS;
             let mut kept: Vec<KaraokeWordFx<'_>> = Vec::with_capacity(MAX_LIFT_WORDS + 1);
             for (i, f) in out.into_iter().enumerate() {
-                if i < cut && f.scale > 1.004 {
-                    kept.push(f);
-                } else if i >= cut {
+                if i >= cut || f.scale > 1.004 {
                     kept.push(f);
                 }
             }
