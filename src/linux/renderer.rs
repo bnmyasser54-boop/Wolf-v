@@ -2033,9 +2033,9 @@ impl NativeRenderer {
         self.pop_rect_clip();
     }
 
-    /// Fallback for the Windows scaled gradient text draw: ignores the scale.
+    /// Fallback for the Windows horizontal-transform gradient text draw: ignores the transform.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_hgradient_scaled(
+    pub fn draw_text_hgradient_xf(
         &mut self,
         text: &str,
         x: f32,
@@ -2049,9 +2049,9 @@ impl NativeRenderer {
         align: TextAlign,
         lit_x: f32,
         fade_w: f32,
-        _scale: f32,
+        _sx: f32,
+        _tx: f32,
         _pivot_x: f32,
-        _pivot_y: f32,
     ) {
         self.draw_text_hgradient(text, x, y, w, h, family, size, weight, color, align, lit_x, fade_w);
     }

@@ -2412,9 +2412,12 @@ impl NativeRenderer {
         }
     }
 
-    /// Same as `draw_text_hgradient`, scaled about a pivot (the karaoke "Pop" word).
+    /// Same as `draw_text_hgradient`, drawn through a horizontal-only transform: scale `sx`
+    /// about `pivot_x` plus a `tx` nudge — the karaoke "Wobble" (better-lyrics' word wobble:
+    /// translateX(0.05em) scaleX(1.025)). Scaling with a matrix keeps the glyph layout cached
+    /// and the motion sub-pixel smooth (text y is rounded, so vertical nudges would snap).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_hgradient_scaled(
+    pub fn draw_text_hgradient_xf(
         &mut self,
         text: &str,
         x: f32,
@@ -2428,11 +2431,11 @@ impl NativeRenderer {
         align: TextAlign,
         lit_x: f32,
         fade_w: f32,
-        scale: f32,
+        sx: f32,
+        tx: f32,
         pivot_x: f32,
-        pivot_y: f32,
     ) {
-        if (scale - 1.0).abs() < 0.002 {
+        if (sx - 1.0).abs() < 0.002 && tx.abs() < 0.02 {
             self.draw_text_hgradient(
                 text, x, y, w, h, family, size, weight, color, align, lit_x, fade_w,
             );
@@ -2442,15 +2445,14 @@ impl NativeRenderer {
         unsafe {
             self.dc.GetTransform(&mut old);
         }
-        let tx = pivot_x * (1.0 - scale);
-        let ty = pivot_y * (1.0 - scale);
+        let e = pivot_x * (1.0 - sx) + tx;
         let m = Matrix3x2 {
-            M11: scale * old.M11,
-            M12: scale * old.M12,
-            M21: scale * old.M21,
-            M22: scale * old.M22,
-            M31: tx * old.M11 + ty * old.M21 + old.M31,
-            M32: tx * old.M12 + ty * old.M22 + old.M32,
+            M11: sx * old.M11,
+            M12: sx * old.M12,
+            M21: old.M21,
+            M22: old.M22,
+            M31: e * old.M11 + old.M31,
+            M32: e * old.M12 + old.M32,
         };
         unsafe {
             self.dc.SetTransform(&m);

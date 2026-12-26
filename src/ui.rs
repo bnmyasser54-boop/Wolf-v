@@ -547,7 +547,7 @@ pub struct UiState {
     karaoke_shown: f32,
     /// Line the smoothed sweep belongs to (reset to 0 when the line changes).
     karaoke_line: Option<usize>,
-    /// Smoothed playback time (seconds) the "Lift" animation is timed with — the same easing
+    /// Smoothed playback time (seconds) the "Wobble" animation is timed with — the same easing
     /// as the sweep, so position corrections never make the word wobble.
     karaoke_clock: f64,
     /// True while the sweep is rewinding after a real seek (keeps rewinding to the target).
@@ -1281,21 +1281,24 @@ impl UiState {
         }
     }
 
-    /// How long a "Lift" word animation lasts at the chosen speed (seconds).
-    fn karaoke_lift_secs(&self) -> f64 {
+    /// How long a "Wobble" word animation lasts at the chosen speed (seconds).
+    fn karaoke_wobble_secs(&self) -> f64 {
         match self.config.lyrics_karaoke_speed.as_str() {
-            "fast" => KARAOKE_LIFT_MIN_SECS * 0.6,
-            "slow" => KARAOKE_LIFT_MIN_SECS * 1.5,
-            _ => KARAOKE_LIFT_MIN_SECS,
+            "fast" => KARAOKE_WOBBLE_SECS * 0.6,
+            "slow" => KARAOKE_WOBBLE_SECS * 1.5,
+            _ => KARAOKE_WOBBLE_SECS,
         }
     }
 
-    /// Every word whose "Lift" animation is still running, so several can move at once.
+    /// Every word whose "Wobble" animation is still running, so several can move at once.
     /// The envelope is timed by the clock — at least `KARAOKE_LIFT_MIN_SECS` per word — so a
     /// short word does not shake the whole scale/lift/glow in a few hundred milliseconds.
-    fn karaoke_lift_fxs(&self) -> Vec<KaraokeWordFx<'_>> {
-        // "pop" was the previous name of this style in a saved config.
-        if !matches!(self.config.lyrics_karaoke_style.as_str(), "lift" | "pop") {
+    fn karaoke_wobble_fxs(&self) -> Vec<KaraokeWordFx<'_>> {
+        // "lift" / "pop" were the previous names of this style in a saved config.
+        if !matches!(
+            self.config.lyrics_karaoke_style.as_str(),
+            "wobble" | "lift" | "pop"
+        ) {
             return Vec::new();
         }
         let Some(idx) = self.lyric_line_idx else {
@@ -1316,7 +1319,7 @@ impl UiState {
             return Vec::new();
         }
         let eff_pos = self.karaoke_clock;
-        let min_secs = self.karaoke_lift_secs();
+        let min_secs = self.karaoke_wobble_secs();
         let mut out: Vec<KaraokeWordFx<'_>> = Vec::new();
         let mut acc = 0.0f32;
         for (wi, w) in line.words.iter().enumerate() {
@@ -1330,10 +1333,11 @@ impl UiState {
                 continue;
             }
             let t = (elapsed / dur) as f32;
-            let (mut scale, glow) = karaoke_lift_env(t);
-            if word_dur < KARAOKE_LIFT_EMPHASIZE_MIN_SECS {
+            let (mut sx, mut tx_em, glow) = karaoke_wobble_env(t);
+            if word_dur < KARAOKE_WOBBLE_EMPHASIZE_MIN_SECS {
                 // Short word: keep only the glow (the sweep already marks it).
-                scale = 1.0;
+                sx = 1.0;
+                tx_em = 0.0;
             }
             let text = w.text.trim();
             let occurrence = line.words[..wi]
@@ -1345,18 +1349,19 @@ impl UiState {
                 occurrence,
                 p0,
                 p1,
-                scale,
+                sx,
+                tx_em,
                 glow,
             });
         }
-        // At most 3 words animate at once (each costs two scaled text draws per frame). Older
-        // ones are only dropped once they are back at ~1.0, so nothing pops.
-        const MAX_LIFT_WORDS: usize = 3;
-        if out.len() > MAX_LIFT_WORDS {
-            let cut = out.len() - MAX_LIFT_WORDS;
-            let mut kept: Vec<KaraokeWordFx<'_>> = Vec::with_capacity(MAX_LIFT_WORDS + 1);
+        // At most 3 words animate at once (each costs two transformed text draws per frame).
+        // Older ones are only dropped once they are back at rest, so nothing pops.
+        const MAX_WOBBLE_WORDS: usize = 3;
+        if out.len() > MAX_WOBBLE_WORDS {
+            let cut = out.len() - MAX_WOBBLE_WORDS;
+            let mut kept: Vec<KaraokeWordFx<'_>> = Vec::with_capacity(MAX_WOBBLE_WORDS + 1);
             for (i, f) in out.into_iter().enumerate() {
-                if i >= cut || f.scale > 1.004 {
+                if i >= cut || (f.sx - 1.0).abs() > 0.002 {
                     kept.push(f);
                 }
             }
@@ -1382,7 +1387,7 @@ impl UiState {
         if dt <= 0.0 {
             return;
         }
-        // Smooth clock for the "Lift" animation: follows the playback time, ignores small
+        // Smooth clock for the "Wobble" animation: follows the playback time, ignores small
         // backward corrections and rewinds slowly on a real seek (same rules as the sweep).
         let dt64 = dt as f64;
         let d = eff - self.karaoke_clock;
@@ -6425,7 +6430,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            let lift_fx = self.karaoke_lift_fxs();
+                            let wobble_fx = self.karaoke_wobble_fxs();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -6439,7 +6444,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                &lift_fx,
+                                &wobble_fx,
                             );
                         }
                     }
@@ -9862,7 +9867,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
-                            let lift_fx = self.karaoke_lift_fxs();
+                            let wobble_fx = self.karaoke_wobble_fxs();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -9876,7 +9881,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                &lift_fx,
+                                &wobble_fx,
                             );
                         }
                     }
@@ -13070,13 +13075,13 @@ WidgetAction::SelectSearchTab(tab) => {
                         &[
                             (
                                 tr.karaoke_style_soft,
-                                kstyle != "lift" && kstyle != "pop",
+                                kstyle != "wobble" && kstyle != "lift" && kstyle != "pop",
                                 WidgetAction::SetLyricsKaraokeStyle("soft"),
                             ),
                             (
-                                tr.karaoke_style_lift,
-                                kstyle == "lift" || kstyle == "pop",
-                                WidgetAction::SetLyricsKaraokeStyle("lift"),
+                                tr.karaoke_style_wobble,
+                                kstyle == "wobble" || kstyle == "lift" || kstyle == "pop",
+                                WidgetAction::SetLyricsKaraokeStyle("wobble"),
                             ),
                         ],
                         accent,
@@ -13086,7 +13091,7 @@ WidgetAction::SelectSearchTab(tab) => {
                         crisp,
                     );
 
-                    // How long the Lift word animation lasts (it used to run inside the word,
+                    // How long the Wobble word animation lasts (it used to run inside the word,
                     // so a 0.2s word finished the whole envelope in a blink).
                     let kspeed = self.config.lyrics_karaoke_speed.clone();
                     y = self.draw_pills_row(
@@ -16953,49 +16958,48 @@ fn draw_wrapped_block(
     }
 }
 
-/// The word being sung right now, for the "Lift" karaoke style: its text, which occurrence of
-/// it inside the line, its weight range, and the per-syllable envelope values.
+/// The word being sung right now, for the "Wobble" karaoke style: its text, which occurrence
+/// of it inside the line, its weight range, and the envelope values.
 pub struct KaraokeWordFx<'a> {
     pub text: &'a str,
     pub occurrence: usize,
     pub p0: f32,
     pub p1: f32,
-    /// Scale: rests at 1.0, peaks at 1.035, back to 1.0.
-    pub scale: f32,
-    /// Glow envelope 0..1 (0 → 1 at 15% → 1 at 60% → 0).
+    /// Horizontal stretch: rests at 1.0, peaks at 1.025 (scaleX only — no vertical motion).
+    pub sx: f32,
+    /// Horizontal nudge in em (translateX): 0 → 0.05 em → 0.
+    pub tx_em: f32,
+    /// Glow envelope 0..1.
     pub glow: f32,
 }
 
-/// Shortest time a "Lift" word animation lasts (seconds). AMLL uses `max(1000ms, word length)`
-/// for the same reason: a 0.2s word would otherwise finish the whole scale/lift/glow envelope
-/// in a blink and read as a fast shake.
-const KARAOKE_LIFT_MIN_SECS: f64 = 1.8;
+/// How long a "Wobble" word animation lasts (seconds) — better-lyrics' word wobble is 1 s.
+const KARAOKE_WOBBLE_SECS: f64 = 1.0;
 
-/// Words shorter than this only glow — no scale or lift. In fast lyrics every word would
-/// otherwise start its own grow/shrink at a different phase, which reads as the line shaking.
-const KARAOKE_LIFT_EMPHASIZE_MIN_SECS: f64 = 0.45;
+/// Words shorter than this only glow — no stretch or nudge. In fast lyrics every word would
+/// otherwise start its own motion at a different phase, which reads as the line shaking.
+const KARAOKE_WOBBLE_EMPHASIZE_MIN_SECS: f64 = 0.45;
 
-/// Per-syllable envelope for the "Lift" style, following the curves used by the
-/// beautiful-lyrics renderer (SyllableVocals): a scale that grows from 0.95 to 1.025 and
-/// settles at 1.0, a small upward drift, and a glow that rises fast, holds, then fades.
-/// `t` runs 0..1 across the word.
-fn karaoke_lift_env(t: f32) -> (f32, f32) {
+/// Word wobble envelope, following better-lyrics' defaults (STYLING-SKILL.md):
+/// `--blyrics-word-wobble-transform-from: scaleX(1)` → peak at 12.5% with
+/// `translateX(0.05em) scaleX(1.025)` → settle at 75% back to `translateX(0) scaleX(1)`.
+/// It is a purely HORIZONTAL motion, so the word never jumps up and down.
+fn karaoke_wobble_env(t: f32) -> (f32, f32, f32) {
     let t = t.clamp(0.0, 1.0);
-    // Smoothstep so the motion starts and ends with zero velocity (no jerk).
     let ease = |x: f32| {
         let x = x.clamp(0.0, 1.0);
         x * x * (3.0 - 2.0 * x)
     };
-    // Scale rests at 1.0 — a word must not jump smaller the moment it becomes active — grows
-    // to 1.03 over the first 40% of its animation, then settles back slowly over the other
-    // 60% (a quick return read as a tremble: the word looked like it was shaking).
-    // (No vertical lift: the renderer rounds text y to whole pixels, so a sub-pixel rise
-    // snapped a full pixel up and down and read as a hard shake.)
-    const PEAK: f32 = 1.025;
-    let scale = if t < 0.5 {
-        1.0 + (PEAK - 1.0) * ease(t / 0.5)
+    const PEAK_T: f32 = 0.125;
+    const SETTLE_T: f32 = 0.75;
+    let (sx, tx_em) = if t < PEAK_T {
+        let k = ease(t / PEAK_T);
+        (1.0 + 0.025 * k, 0.05 * k)
+    } else if t < SETTLE_T {
+        let k = ease((t - PEAK_T) / (SETTLE_T - PEAK_T));
+        (1.025 - 0.025 * k, 0.05 * (1.0 - k))
     } else {
-        PEAK - (PEAK - 1.0) * ease((t - 0.5) / 0.5)
+        (1.0, 0.0)
     };
     let glow = if t < 0.15 {
         ease(t / 0.15)
@@ -17004,7 +17008,7 @@ fn karaoke_lift_env(t: f32) -> (f32, f32) {
     } else {
         1.0 - ease((t - 0.6) / 0.4)
     };
-    (scale, glow)
+    (sx, tx_em, glow)
 }
 
 /// Finds the `occurrence`-th copy of `word` inside `line`, as a byte range.
@@ -17143,7 +17147,7 @@ fn draw_wrapped_block_karaoke(
         // Soft leading edge: solid up to the sweep point, then fading out over half a line.
         let fade = (line_h * 0.5).max(2.0);
         let lit_x = line_left + sub_lit;
-        // "Lift" style: every word whose animation is still running is drawn on its own
+        // "Wobble" style: every word whose animation is still running is drawn on its own
         // (prefix / word / suffix pieces) so a word is never drawn twice, and several words can
         // move at once — the envelope is timed by the clock, not by the sweep across the word.
         let mut segs: Vec<(usize, usize, &KaraokeWordFx)> = Vec::new();
@@ -17205,16 +17209,17 @@ fn draw_wrapped_block_karaoke(
                 let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
                 if wx < lit_x {
                     let pivot_x = wx + word_w * 0.5;
-                    let pivot_y = text_y + text_h * 0.5;
+                    let tx = f.tx_em * sz;
                     // The gradient brush lives in the transformed space, so pre-divide by the
-                    // scale: the lit edge then stays exactly on the sweep line while the word
-                    // grows (no drift of the highlight inside the word).
-                    let lit_scaled = pivot_x + (lit_x - pivot_x) / f.scale.max(0.01);
-                    let fade_scaled = fade / f.scale.max(0.01);
+                    // horizontal transform: the lit edge then stays exactly on the sweep line
+                    // while the word wobbles (no drift of the highlight inside the word).
+                    let sx = f.sx.max(0.01);
+                    let lit_scaled = pivot_x + (lit_x - pivot_x - tx) / sx;
+                    let fade_scaled = fade / sx;
                     if f.glow > 0.02 {
                         let bloom =
                             Rgba::new(color.r, color.g, color.b, color.a * 0.35 * f.glow);
-                        r.draw_text_hgradient_scaled(
+                        r.draw_text_hgradient_xf(
                             word,
                             wx,
                             text_y,
@@ -17227,12 +17232,12 @@ fn draw_wrapped_block_karaoke(
                             TextAlign::Left,
                             lit_scaled,
                             fade_scaled,
-                            f.scale * 1.05,
+                            sx,
+                            tx,
                             pivot_x,
-                            pivot_y,
                         );
                     }
-                    r.draw_text_hgradient_scaled(
+                    r.draw_text_hgradient_xf(
                         word,
                         wx,
                         text_y,
@@ -17245,9 +17250,9 @@ fn draw_wrapped_block_karaoke(
                         TextAlign::Left,
                         lit_scaled,
                         fade_scaled,
-                        f.scale,
+                        sx,
+                        tx,
                         pivot_x,
-                        pivot_y,
                     );
                 }
                 cursor = ce;
@@ -17680,7 +17685,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 690.0,
         title: |t| t.lyrics_karaoke_style_title,
         subtitle: |t| t.lyrics_karaoke_style_sub,
-        keywords: "karaoke animation style soft lift glow scale word hieu ung tu tung tu",
+        keywords: "karaoke animation style soft wobble glow scale word hieu ung tu tung tu",
     },
     SettingsCatalogItem {
         id: "spotify_auth",
@@ -18479,46 +18484,47 @@ mod tests {
     }
 
     #[test]
-    fn karaoke_lift_envelope_rests_at_one_and_eases_in_out() {
-        // Rest state: no scale, no glow — a word never jumps when it becomes active.
-        let (s0, g0) = karaoke_lift_env(0.0);
+    fn karaoke_wobble_envelope_matches_better_lyrics_defaults() {
+        // Rest: no stretch, no nudge, no glow.
+        let (s0, x0, g0) = karaoke_wobble_env(0.0);
         assert!((s0 - 1.0).abs() < 0.001);
+        assert!(x0.abs() < 0.001);
         assert!(g0.abs() < 0.001);
-        // Peak at 50%: 1.025 scale, glow holding at 1 until 60% then fading.
-        let (sp, gp) = karaoke_lift_env(0.5);
+        // Peak at 12.5%: scaleX(1.025) + translateX(0.05em).
+        let (sp, xp, gp) = karaoke_wobble_env(0.125);
         assert!((sp - 1.025).abs() < 0.001, "sp = {sp}");
-        assert!(gp > 0.99, "gp = {gp}");
-        // Smoothstep: half way up the rise is exactly half the amplitude.
-        let (sh, _) = karaoke_lift_env(0.25);
-        assert!((sh - 1.0125).abs() < 0.001, "sh = {sh}");
-        // The settle back is as slow as the rise (no tremble): at 70% it is still above 1.01.
-        assert!(karaoke_lift_env(0.7).0 > 1.01);
-        // Back to rest at the end.
-        let (s1, g1) = karaoke_lift_env(1.0);
+        assert!((xp - 0.05).abs() < 0.001, "xp = {xp}");
+        assert!(gp > 0.5, "gp = {gp}");
+        // Settled by 75%: back to rest, and it stays there.
+        let (ss, xs, _) = karaoke_wobble_env(0.75);
+        assert!((ss - 1.0).abs() < 0.001);
+        assert!(xs.abs() < 0.001);
+        let (s1, x1, g1) = karaoke_wobble_env(1.0);
         assert!((s1 - 1.0).abs() < 0.001);
+        assert!(x1.abs() < 0.001);
         assert!(g1.abs() < 0.001);
-        // Monotonic rise to the peak, then monotonic fall.
+        // The stretch only ever moves horizontally: rises to the peak, falls to 75%.
         let mut prev = 0.0;
-        for i in 0..=50 {
-            let sc = karaoke_lift_env(i as f32 / 100.0).0;
+        for i in 0..=12 {
+            let sc = karaoke_wobble_env(i as f32 / 100.0).0;
             assert!(sc >= prev - 0.0001);
             prev = sc;
         }
-        prev = 1.1;
-        for i in 50..=100 {
-            let sc = karaoke_lift_env(i as f32 / 100.0).0;
+        prev = karaoke_wobble_env(0.125).0;
+        for i in 13..=75 {
+            let sc = karaoke_wobble_env(i as f32 / 100.0).0;
             assert!(sc <= prev + 0.0001);
             prev = sc;
         }
         // Glow peaks by 15% and holds until 60%.
-        assert!(karaoke_lift_env(0.15).1 > 0.99);
-        assert!(karaoke_lift_env(0.45).1 > 0.99);
+        assert!(karaoke_wobble_env(0.15).2 > 0.99);
+        assert!(karaoke_wobble_env(0.45).2 > 0.99);
     }
 
     #[test]
-    fn karaoke_lift_fx_runs_on_the_clock_with_a_minimum_duration() {
+    fn karaoke_wobble_fx_runs_on_the_clock_with_a_minimum_duration() {
         let cfg = AppConfig {
-            lyrics_karaoke_style: "lift".to_string(),
+            lyrics_karaoke_style: "wobble".to_string(),
             ..Default::default()
         };
         let hw = HardwareProfile {
@@ -18530,7 +18536,6 @@ mod tests {
             app_ram_mb: 10.0,
         };
         let mut ui = UiState::new(cfg, hw);
-        // Two long notes, so both get the full scale/lift/glow.
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 10.0,
             text: "Hello world".to_string(),
@@ -18551,53 +18556,53 @@ mod tests {
         ui.lyric_line_idx = Some(0);
         // At the word's start: rest state (no jump).
         ui.karaoke_clock = 10.0;
-        let fx = ui.karaoke_lift_fxs();
+        let fx = ui.karaoke_wobble_fxs();
         assert_eq!(fx.len(), 1);
         assert_eq!(fx[0].text, "Hello");
-        assert!((fx[0].scale - 1.0).abs() < 0.01, "scale = {}", fx[0].scale);
+        assert!((fx[0].sx - 1.0).abs() < 0.01, "sx = {}", fx[0].sx);
         assert!(fx[0].glow < 0.01);
-        // 0.45s in: still animating even though the word itself is 0.6s and the envelope
-        // lasts at least KARAOKE_LIFT_MIN_SECS (1.8s) — t = 0.25.
-        ui.karaoke_clock = 10.45;
-        let fx = ui.karaoke_lift_fxs();
+        // Peak at 12.5% of the 1 s wobble.
+        ui.karaoke_clock = 10.125;
+        let fx = ui.karaoke_wobble_fxs();
         assert_eq!(fx.len(), 1);
-        assert!(fx[0].scale > 1.01 && fx[0].scale < 1.026, "scale = {}", fx[0].scale);
-        // 0.75s in: the first word is settling while the second has started — two at once.
-        ui.karaoke_clock = 10.75;
-        let fx = ui.karaoke_lift_fxs();
+        assert!((fx[0].sx - 1.025).abs() < 0.002, "sx = {}", fx[0].sx);
+        assert!((fx[0].tx_em - 0.05).abs() < 0.002, "tx = {}", fx[0].tx_em);
+        // 0.6s in: the first word is settling, the second has started — two at once.
+        ui.karaoke_clock = 10.6;
+        let fx = ui.karaoke_wobble_fxs();
         assert_eq!(fx.len(), 2, "both words animate at once");
         assert_eq!(fx[1].text, "world");
-        assert!(fx[1].glow > 0.5, "glow = {}", fx[1].glow);
-        // 1.9s after a word started its animation is over, the next one is still running.
-        ui.karaoke_clock = 11.9;
-        let fx = ui.karaoke_lift_fxs();
+        // 1.2s after a word started its wobble is over, the next one is still running.
+        ui.karaoke_clock = 11.2;
+        let fx = ui.karaoke_wobble_fxs();
         assert!(fx.iter().all(|f| f.text != "Hello"), "Hello finished");
         assert!(fx.iter().any(|f| f.text == "world"));
         // Well past the line: nothing animates.
         ui.karaoke_clock = 14.0;
-        assert!(ui.karaoke_lift_fxs().is_empty());
-        // A short word only glows — it never changes size or position.
+        assert!(ui.karaoke_wobble_fxs().is_empty());
+        // A short word only glows — it never stretches or moves.
         ui.lyrics.lines[0].words[0].end = 10.25;
         ui.karaoke_clock = 10.1;
-        let fx = ui.karaoke_lift_fxs();
+        let fx = ui.karaoke_wobble_fxs();
         assert_eq!(fx.len(), 1);
-        assert!((fx[0].scale - 1.0).abs() < 0.001, "scale = {}", fx[0].scale);
+        assert!((fx[0].sx - 1.0).abs() < 0.001, "sx = {}", fx[0].sx);
+        assert!(fx[0].tx_em.abs() < 0.0001);
         assert!(fx[0].glow > 0.1, "glow = {}", fx[0].glow);
-        // The soft style has no lift effect.
+        // The soft style has no wobble.
         ui.config.lyrics_karaoke_style = "soft".to_string();
-        assert!(ui.karaoke_lift_fxs().is_empty());
+        assert!(ui.karaoke_wobble_fxs().is_empty());
     }
 
     #[test]
-    fn karaoke_speed_setting_changes_the_lift_duration() {
+    fn karaoke_speed_setting_changes_the_wobble_duration() {
         let mut ui = make_test_ui(AppConfig::default());
-        assert!((ui.karaoke_lift_secs() - 1.8).abs() < 0.001);
+        assert!((ui.karaoke_wobble_secs() - 1.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("fast"));
-        assert!((ui.karaoke_lift_secs() - 1.08).abs() < 0.001);
+        assert!((ui.karaoke_wobble_secs() - 0.6).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("slow"));
-        assert!((ui.karaoke_lift_secs() - 2.7).abs() < 0.001);
+        assert!((ui.karaoke_wobble_secs() - 1.5).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("normal"));
-        assert!((ui.karaoke_lift_secs() - 1.8).abs() < 0.001);
+        assert!((ui.karaoke_wobble_secs() - 1.0).abs() < 0.001);
     }
 
     #[test]
