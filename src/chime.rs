@@ -159,10 +159,8 @@ mod tests {
         let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
         assert_eq!(data_len + 44, wav.len());
 
-        let samples: Vec<i16> = wav[44..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let (chunks, _rest) = wav[44..].as_chunks::<2>();
+        let samples: Vec<i16> = chunks.iter().map(|c| i16::from_le_bytes(*c)).collect();
         let secs = samples.len() as f32 / SAMPLE_RATE as f32;
         assert!((1.0..=2.0).contains(&secs), "chime should be short, got {secs}s");
 
