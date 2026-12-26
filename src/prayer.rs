@@ -67,6 +67,26 @@ impl Prayer {
         }
     }
 
+    pub fn name_ar(self) -> &'static str {
+        match self {
+            Prayer::Fajr => "الفجر",
+            Prayer::Sunrise => "الشروق",
+            Prayer::Dhuhr => "الظهر",
+            Prayer::Asr => "العصر",
+            Prayer::Maghrib => "المغرب",
+            Prayer::Isha => "العشاء",
+        }
+    }
+
+    /// Name in the chosen prayer-names language ("ar" → Arabic, anything else → English).
+    pub fn display_name(self, names_lang: &str) -> &'static str {
+        if names_lang.eq_ignore_ascii_case("ar") {
+            self.name_ar()
+        } else {
+            self.name()
+        }
+    }
+
     /// Sunrise is listed for reference only: it has no prayer and never fires a reminder.
     pub fn is_prayer(self) -> bool {
         !matches!(self, Prayer::Sunrise)
@@ -519,6 +539,19 @@ mod tests {
         let sunrise = t[Prayer::Sunrise.index()];
         let due = reminders_between(sunrise - 3600, sunrise, &[15]);
         assert!(due.iter().all(|r| r.0 != Prayer::Sunrise));
+    }
+
+    #[test]
+    fn prayer_names_switch_between_english_and_arabic() {
+        assert_eq!(Prayer::Fajr.display_name("en"), "Fajr");
+        assert_eq!(Prayer::Fajr.display_name("ar"), "الفجر");
+        assert_eq!(Prayer::Sunrise.display_name("ar"), "الشروق");
+        assert_eq!(Prayer::Dhuhr.display_name("ar"), "الظهر");
+        assert_eq!(Prayer::Asr.display_name("ar"), "العصر");
+        assert_eq!(Prayer::Maghrib.display_name("ar"), "المغرب");
+        assert_eq!(Prayer::Isha.display_name("ar"), "العشاء");
+        // Anything unknown falls back to English.
+        assert_eq!(Prayer::Isha.display_name("vi"), "Isha");
     }
 
     #[test]

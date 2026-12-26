@@ -202,8 +202,10 @@ pub enum WidgetAction {
     ToggleWeatherFahrenheit,
     TogglePrayerTimes,
     SetPrayerCountdownMode(&'static str),
+    SetPrayerNamesLang(&'static str),
     TogglePrayerPillSeconds,
     TogglePrayerThemeColor,
+    TogglePrayerChime,
     TogglePrayerPanelCountdown,
     TogglePrayerReminders,
     AddPrayerReminder(u32),
@@ -1761,6 +1763,19 @@ impl UiState {
             || self.focused_field.is_some()
     }
 
+    /// Wraps Arabic pill text in an RTL embedding so Windows text layout puts the prayer
+    /// name on the right and the countdown on its left ("الفجر بعد 7h 39m").
+    fn prayer_rtl(text: String) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            format!("\u{202B}{text}\u{202C}")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            text
+        }
+    }
+
     /// Earliest reminder offset (minutes) configured — the window for the "Before prayer" pill countdown.
     fn prayer_pill_lead_secs(&self) -> i64 {
         self.config
@@ -2165,6 +2180,7 @@ impl UiState {
                     prayer_now_unix,
                     &self.config.prayer_reminders,
                 );
+                let mut alerted = false;
                 for (prayer, minutes_before, fire_at) in due {
                     // Skip stale alerts (e.g. the machine slept through the reminder).
                     if prayer_now_unix - fire_at <= 600 {
@@ -2172,7 +2188,11 @@ impl UiState {
                             prayer,
                             minutes_before,
                         });
+                        alerted = true;
                     }
+                }
+                if alerted && self.config.prayer_chime {
+                    crate::chime::play_prayer_chime();
                 }
             }
             self.prayer_last_check_unix = prayer_now_unix;
@@ -3226,6 +3246,14 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.prayer_follow_theme = !self.config.prayer_follow_theme;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::TogglePrayerChime => {
+                    self.config.prayer_chime = !self.config.prayer_chime;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetPrayerNamesLang(lang) => {
+                    self.config.prayer_names_lang = if lang == "ar" { "ar" } else { "en" }.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::TogglePrayerReminders => {
                     self.config.prayer_reminders_enabled = !self.config.prayer_reminders_enabled;
                     effects.push(UiEffect::SaveConfig);
@@ -4101,6 +4129,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.config.show_prayer_times.hash(&mut h);
                 self.config.prayer_countdown_mode.hash(&mut h);
                 self.config.prayer_pill_seconds.hash(&mut h);
+                self.config.prayer_names_lang.hash(&mut h);
                 self.config.prayer_reminders.hash(&mut h);
                 // A live seconds countdown changes the pill text every second.
                 (if self.prayer_pill_live() {
@@ -4721,63 +4750,78 @@ WidgetAction::SelectSearchTab(tab) => {
             .unwrap_or(0.0);
 
         // Next Cairo prayer chip: "Maghrib 17:06", or the countdown "Maghrib in 1h 24m" /
-        // live "Maghrib in 7h 39m 12s" depending on the Pill Countdown settings.
+        // "Maghrib in 59m 12s" depending on the Pill Countdown settings. With Arabic prayer
+        // names the chip reads right-to-left: "الفجر بعد 7h 39m".
+        let names_ar = self.config.prayer_names_lang.eq_ignore_ascii_case("ar");
         let (prayer_str, prayer_tmpl) = if self.config.show_prayer_times {
             let now_unix = crate::prayer::now_unix();
             let (prayer, at) = crate::prayer::next_prayer(now_unix);
             let secs = (at - now_unix).max(0);
+            let name = prayer.display_name(&self.config.prayer_names_lang);
             if self.prayer_pill_countdown_active() {
-                let lang = Lang::from_code(&self.config.language);
-                // Under an hour (and Live Seconds on): "59m 12s" then "45s".
-                // An hour or more: "7h 39m" only, so it never ticks every second that early.
-                if self.prayer_pill_shows_seconds(secs) {
-                    let tmpl = if lang == Lang::Vi {
-                        "Maghrib sau 59m 59s"
+                let with_secs = self.prayer_pill_shows_seconds(secs);
+                if names_ar {
+                    let tmpl = if with_secs {
+                        "المغرب بعد 59m 59s"
                     } else {
-                        "Maghrib in 59m 59s"
+                        "المغرب بعد 17h 54m"
                     };
                     (
-                        Some(i18n::prayer_countdown_text_secs(lang, prayer.name(), secs)),
-                        tmpl,
+                        Some(Self::prayer_rtl(i18n::prayer_countdown_ar(name, secs, with_secs))),
+                        Self::prayer_rtl(tmpl.to_string()),
                     )
                 } else {
-                    let tmpl = if lang == Lang::Vi {
-                        "Maghrib sau 17h 54m"
+                    let lang = Lang::from_code(&self.config.language);
+                    if with_secs {
+                        let tmpl = if lang == Lang::Vi {
+                            "Maghrib sau 59m 59s"
+                        } else {
+                            "Maghrib in 59m 59s"
+                        };
+                        (
+                            Some(i18n::prayer_countdown_text_secs(lang, name, secs)),
+                            tmpl.to_string(),
+                        )
                     } else {
-                        "Maghrib in 17h 54m"
-                    };
-                    (
-                        Some(i18n::prayer_countdown_text(lang, prayer.name(), secs)),
-                        tmpl,
-                    )
+                        let tmpl = if lang == Lang::Vi {
+                            "Maghrib sau 17h 54m"
+                        } else {
+                            "Maghrib in 17h 54m"
+                        };
+                        (
+                            Some(i18n::prayer_countdown_text(lang, name, secs)),
+                            tmpl.to_string(),
+                        )
+                    }
                 }
             } else {
-                let tmpl = if self.config.clock_24h {
-                    "Maghrib 88:88"
+                let hm = crate::prayer::format_hm(
+                    crate::prayer::cairo_minute_of_day(at),
+                    self.config.clock_24h,
+                );
+                if names_ar {
+                    (
+                        Some(Self::prayer_rtl(format!("{name} {hm}"))),
+                        Self::prayer_rtl("المغرب 12:88 PM".to_string()),
+                    )
                 } else {
-                    "Maghrib 12:88 PM"
-                };
-                (
-                    Some(format!(
-                        "{} {}",
-                        prayer.name(),
-                        crate::prayer::format_hm(
-                            crate::prayer::cairo_minute_of_day(at),
-                            self.config.clock_24h
-                        )
-                    )),
-                    tmpl,
-                )
+                    let tmpl = if self.config.clock_24h {
+                        "Maghrib 88:88"
+                    } else {
+                        "Maghrib 12:88 PM"
+                    };
+                    (Some(format!("{name} {hm}")), tmpl.to_string())
+                }
             }
         } else {
-            (None, "")
+            (None, String::new())
         };
         let prayer_w = prayer_str
             .as_ref()
             .map(|t| {
                 let w = r
                     .measure_text_width(t, &family, 12.0 * fscale, 600)
-                    .max(r.measure_text_width(prayer_tmpl, &family, 12.0 * fscale, 600));
+                    .max(r.measure_text_width(&prayer_tmpl, &family, 12.0 * fscale, 600));
                 (w + 16.0 * s).ceil()
             })
             .unwrap_or(0.0);
@@ -5960,7 +6004,14 @@ WidgetAction::SelectSearchTab(tab) => {
                 r.fill_circle(icon_x, mid_y, 8.5, col.with_alpha(0.24));
                 draw_bell_icon(r, icon_x, mid_y, col);
                 let lang = Lang::from_code(&self.config.language);
-                let txt = i18n::prayer_hud_text(lang, prayer.name(), *minutes_before);
+                let txt = if self.config.prayer_names_lang.eq_ignore_ascii_case("ar") {
+                    Self::prayer_rtl(i18n::prayer_hud_ar(
+                        prayer.display_name(&self.config.prayer_names_lang),
+                        *minutes_before,
+                    ))
+                } else {
+                    i18n::prayer_hud_text(lang, prayer.name(), *minutes_before)
+                };
                 r.draw_text(
                     &txt,
                     cx + 38.0,
@@ -7854,7 +7905,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 crisp,
             );
             r.draw_text(
-                next_prayer.name(),
+                next_prayer.display_name(&self.config.prayer_names_lang),
                 x0,
                 panel_y + 20.0 * s,
                 w0 * 0.62,
@@ -7952,7 +8003,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     r.fill_circle(pcx, dot_y, 3.4, dot_col);
                 }
                 r.draw_text(
-                    prayer.name(),
+                    prayer.display_name(&self.config.prayer_names_lang),
                     col_x,
                     tl_y + 14.0,
                     col_w,
@@ -12614,6 +12665,37 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
+                // Prayer names: English (Fajr) or Arabic (الفجر). Layout stays left-to-right
+                // everywhere except the compact pill, which reads right-to-left in Arabic.
+                let names_lang = self.config.prayer_names_lang.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.prayer_names_title,
+                    tr.prayer_names_sub,
+                    &[
+                        (
+                            tr.prayer_name_en,
+                            names_lang != "ar",
+                            WidgetAction::SetPrayerNamesLang("en"),
+                        ),
+                        (
+                            tr.prayer_name_ar,
+                            names_lang == "ar",
+                            WidgetAction::SetPrayerNamesLang("ar"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 // Countdown on the compact pill: always / only from the earliest reminder / off.
                 let cd_mode = self.config.prayer_countdown_mode.clone();
                 y = self.draw_pills_row(
@@ -12680,6 +12762,25 @@ WidgetAction::SelectSearchTab(tab) => {
                     tr.prayer_theme_sub,
                     prayer_theme,
                     WidgetAction::TogglePrayerThemeColor,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let prayer_chime = self.config.prayer_chime;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.prayer_chime_title,
+                    tr.prayer_chime_sub,
+                    prayer_chime,
+                    WidgetAction::TogglePrayerChime,
                     accent,
                     family,
                     fscale,
@@ -15998,9 +16099,17 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "prayer times cairo egypt fajr dhuhr asr maghrib isha salat gio cau nguyen",
     },
     SettingsCatalogItem {
-        id: "prayer_countdown",
+        id: "prayer_names",
         tab: StudioTab::Island,
         scroll_y: 2210.0,
+        title: |t| t.prayer_names_title,
+        subtitle: |t| t.prayer_names_sub,
+        keywords: "prayer names arabic english fajr الفجر ten cau nguyen tieng a rap",
+    },
+    SettingsCatalogItem {
+        id: "prayer_countdown",
+        tab: StudioTab::Island,
+        scroll_y: 2266.0,
         title: |t| t.prayer_countdown_title,
         subtitle: |t| t.prayer_countdown_sub,
         keywords: "prayer countdown adhan time left always before off dem nguoc con lai",
@@ -16008,7 +16117,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_pill_seconds",
         tab: StudioTab::Island,
-        scroll_y: 2266.0,
+        scroll_y: 2322.0,
         title: |t| t.prayer_pill_secs_title,
         subtitle: |t| t.prayer_pill_secs_sub,
         keywords: "prayer countdown seconds live pill giay truc tiep",
@@ -16016,15 +16125,23 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_theme",
         tab: StudioTab::Island,
-        scroll_y: 2322.0,
+        scroll_y: 2378.0,
         title: |t| t.prayer_theme_title,
         subtitle: |t| t.prayer_theme_sub,
         keywords: "prayer color theme song album art accent mau theo bai hat",
     },
     SettingsCatalogItem {
+        id: "prayer_chime",
+        tab: StudioTab::Island,
+        scroll_y: 2434.0,
+        title: |t| t.prayer_chime_title,
+        subtitle: |t| t.prayer_chime_sub,
+        keywords: "prayer chime sound tone bell alert am thanh chuong",
+    },
+    SettingsCatalogItem {
         id: "prayer_reminders",
         tab: StudioTab::Island,
-        scroll_y: 2378.0,
+        scroll_y: 2490.0,
         title: |t| t.prayer_rem_title,
         subtitle: |t| t.prayer_rem_sub,
         keywords: "prayer reminder alert before adhan nhac nho canh bao",
@@ -16032,7 +16149,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_reminder_offsets",
         tab: StudioTab::Island,
-        scroll_y: 2434.0,
+        scroll_y: 2546.0,
         title: |t| t.prayer_add_title,
         subtitle: |t| t.prayer_add_sub,
         keywords: "prayer reminder minutes offsets multiple nhac nho phut",
@@ -16040,7 +16157,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "prayer_panel_countdown",
         tab: StudioTab::Island,
-        scroll_y: 2504.0,
+        scroll_y: 2616.0,
         title: |t| t.prayer_panel_cd_title,
         subtitle: |t| t.prayer_panel_cd_sub,
         keywords: "prayer page countdown big live dem nguoc trang cau nguyen",
@@ -16048,7 +16165,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "reset",
         tab: StudioTab::Island,
-        scroll_y: 2562.0,
+        scroll_y: 2674.0,
         title: |t| t.reset_title,
         subtitle: |t| t.reset_sub,
         keywords: "reset default restore khoi phuc mac dinh dat lai",
@@ -16370,6 +16487,20 @@ mod tests {
         assert!(ui.config.prayer_panel_countdown);
         let _ = click_action(&mut ui, WidgetAction::TogglePrayerPanelCountdown);
         assert!(!ui.config.prayer_panel_countdown);
+    }
+
+    #[test]
+    fn prayer_names_language_and_chime_settings_switch() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert_eq!(ui.config.prayer_names_lang, "en");
+        let _ = click_action(&mut ui, WidgetAction::SetPrayerNamesLang("ar"));
+        assert_eq!(ui.config.prayer_names_lang, "ar");
+        // Anything unknown falls back to English.
+        let _ = click_action(&mut ui, WidgetAction::SetPrayerNamesLang("bogus"));
+        assert_eq!(ui.config.prayer_names_lang, "en");
+        assert!(ui.config.prayer_chime);
+        let _ = click_action(&mut ui, WidgetAction::TogglePrayerChime);
+        assert!(!ui.config.prayer_chime);
     }
 
     #[test]

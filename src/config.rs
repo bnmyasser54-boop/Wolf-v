@@ -122,6 +122,8 @@ pub struct AppConfig {
     pub prayer_countdown_mode: String, // compact-pill countdown: "always" | "before" | "off"
     pub prayer_pill_seconds: bool, // live seconds on the compact-pill countdown (1 Hz redraw)
     pub prayer_follow_theme: bool, // prayer chip/page color follows the playing song's accent
+    pub prayer_names_lang: String, // prayer names: "en" (Fajr) | "ar" (الفجر)
+    pub prayer_chime: bool,        // short chime with each prayer alert
     pub prayer_panel_countdown: bool, // big live countdown on the Prayer Times page
     pub prayer_reminders_enabled: bool, // capsule alert before each prayer
     pub prayer_reminders: Vec<u32>, // minutes before each prayer to alert; one entry per alert (0 = at prayer time)
@@ -234,6 +236,8 @@ impl Default for AppConfig {
             prayer_countdown_mode: "always".to_string(),
             prayer_pill_seconds: true,
             prayer_follow_theme: true,
+            prayer_names_lang: "en".to_string(),
+            prayer_chime: true,
             prayer_panel_countdown: true,
             prayer_reminders_enabled: true,
             prayer_reminders: vec![15, 5],

@@ -214,6 +214,12 @@ pub struct Strings {
     pub prayer_pill_secs_sub: &'static str,
     pub prayer_theme_title: &'static str,
     pub prayer_theme_sub: &'static str,
+    pub prayer_names_title: &'static str,
+    pub prayer_names_sub: &'static str,
+    pub prayer_name_en: &'static str,
+    pub prayer_name_ar: &'static str,
+    pub prayer_chime_title: &'static str,
+    pub prayer_chime_sub: &'static str,
     pub prayer_panel_cd_title: &'static str,
     pub prayer_panel_cd_sub: &'static str,
     pub web_browse_title: &'static str,
@@ -481,6 +487,12 @@ const EN: Strings = Strings {
     prayer_pill_secs_sub: "Seconds under 1 hour: 59m 12s, then 45s (off: minutes only)",
     prayer_theme_title: "Prayer Color Follows Song",
     prayer_theme_sub: "Tint the prayer chip & page with the playing song's color, like Now Playing",
+    prayer_names_title: "Prayer Names",
+    prayer_names_sub: "English (Fajr) or Arabic (الفجر); the pill reads right-to-left in Arabic",
+    prayer_name_en: "English",
+    prayer_name_ar: "العربية",
+    prayer_chime_title: "Prayer Chime",
+    prayer_chime_sub: "Short calm chime with each prayer alert",
     prayer_panel_cd_title: "Prayer Page Countdown",
     prayer_panel_cd_sub: "Big live countdown in the Prayer Times page",
     web_browse_title: "Web Browsing Mode",
@@ -745,6 +757,12 @@ const VI: Strings = Strings {
     prayer_pill_secs_sub: "Hiện giây khi còn dưới 1 giờ: 59m 12s, rồi 45s (tắt: chỉ phút)",
     prayer_theme_title: "Màu cầu nguyện theo bài hát",
     prayer_theme_sub: "Lấy màu từ bài đang phát cho chip và trang cầu nguyện, như bảng Đang phát",
+    prayer_names_title: "Tên giờ cầu nguyện",
+    prayer_names_sub: "Tiếng Anh (Fajr) hoặc tiếng Ả Rập (الفجر); thanh thu gọn đọc từ phải sang trái",
+    prayer_name_en: "English",
+    prayer_name_ar: "العربية",
+    prayer_chime_title: "Chuông cầu nguyện",
+    prayer_chime_sub: "Tiếng chuông ngắn, nhẹ nhàng cùng mỗi lần nhắc cầu nguyện",
     prayer_panel_cd_title: "Đếm ngược trong trang cầu nguyện",
     prayer_panel_cd_sub: "Đồng hồ đếm ngược lớn trong trang Giờ cầu nguyện",
     web_browse_title: "Chế độ lướt web",
@@ -1046,6 +1064,46 @@ pub fn prayer_countdown_text_secs(lang: Lang, prayer: &str, secs: i64) -> String
     }
 }
 
+/// Arabic pill countdown: "الفجر بعد 7h 39m", "الفجر بعد 59m 12s", "الفجر الآن".
+pub fn prayer_countdown_ar(name: &str, secs: i64, with_seconds: bool) -> String {
+    if secs <= 0 || (!with_seconds && secs < 60) {
+        return format!("{name} الآن");
+    }
+    let cd = if with_seconds {
+        crate::prayer::format_countdown_seconds(secs)
+    } else {
+        crate::prayer::format_countdown(secs)
+    };
+    format!("{name} بعد {cd}")
+}
+
+/// Arabic lead time for the capsule alert: "15 دقيقة", "ساعة", "ساعة و 30 دقيقة".
+pub fn arabic_lead(minutes: u32) -> String {
+    if minutes < 60 {
+        return format!("{minutes} دقيقة");
+    }
+    let (h, m) = (minutes / 60, minutes % 60);
+    let hours = if h == 1 {
+        "ساعة".to_string()
+    } else {
+        format!("{h} ساعات")
+    };
+    if m == 0 {
+        hours
+    } else {
+        format!("{hours} و {m} دقيقة")
+    }
+}
+
+/// Arabic capsule alert: "الفجر بعد 15 دقيقة" / "حان وقت الفجر".
+pub fn prayer_hud_ar(name: &str, minutes_before: u32) -> String {
+    if minutes_before == 0 {
+        format!("حان وقت {name}")
+    } else {
+        format!("{name} بعد {}", arabic_lead(minutes_before))
+    }
+}
+
 /// Reminder offset pill label: "15 min", "1h 30m", "At time".
 pub fn prayer_lead_label(lang: Lang, minutes: u32) -> String {
     if minutes == 0 {
@@ -1105,5 +1163,25 @@ mod tests {
         assert_eq!(prayer_countdown_text_secs(Lang::En, "Fajr", 0), "Fajr now");
         assert_eq!(prayer_hud_text(Lang::En, "Fajr", 15), "Fajr in 15 min");
         assert_eq!(prayer_hud_text(Lang::En, "Fajr", 0), "Fajr time now");
+    }
+
+    #[test]
+    fn arabic_prayer_labels_use_the_arabic_phrasing() {
+        assert_eq!(
+            prayer_countdown_ar("الفجر", 7 * 3600 + 39 * 60, false),
+            "الفجر بعد 7h 39m"
+        );
+        assert_eq!(
+            prayer_countdown_ar("الفجر", 59 * 60 + 12, true),
+            "الفجر بعد 59m 12s"
+        );
+        assert_eq!(prayer_countdown_ar("الفجر", 45, true), "الفجر بعد 45s");
+        assert_eq!(prayer_countdown_ar("الفجر", 0, true), "الفجر الآن");
+        assert_eq!(prayer_countdown_ar("الفجر", 20, false), "الفجر الآن");
+        assert_eq!(prayer_hud_ar("الفجر", 15), "الفجر بعد 15 دقيقة");
+        assert_eq!(prayer_hud_ar("الفجر", 0), "حان وقت الفجر");
+        assert_eq!(prayer_hud_ar("الفجر", 60), "الفجر بعد ساعة");
+        assert_eq!(prayer_hud_ar("الفجر", 90), "الفجر بعد ساعة و 30 دقيقة");
+        assert_eq!(prayer_hud_ar("الفجر", 120), "الفجر بعد 2 ساعات");
     }
 }

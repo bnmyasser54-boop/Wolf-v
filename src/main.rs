@@ -13,6 +13,7 @@ mod audio;
 #[cfg(target_os = "windows")]
 mod backdrop;
 mod browser_bridge;
+mod chime;
 mod config;
 mod control_center;
 mod i18n;
