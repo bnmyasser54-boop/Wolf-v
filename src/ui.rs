@@ -1276,17 +1276,15 @@ impl UiState {
         }
     }
 
-    /// The word being sung right now: its text, its weight range inside the line (same scale as
-    /// the sweep progress) and a pop factor that starts at 1.0 when the word begins and decays.
+    /// The word the sweep is on right now: its text, its weight range inside the line and a
+    /// glow factor that rises quickly at the word's start and fades by its end. Driven by the
+    /// same smoothed progress as the sweep itself, so the glow and the highlight never drift.
     fn karaoke_word_fx(&self) -> Option<(String, f32, f32, f32)> {
         let idx = self.lyric_line_idx?;
         let line = self.lyrics.lines.get(idx)?;
         if line.words.is_empty() {
             return None;
         }
-        let eff_pos = (self.display_pos_secs
-            - (crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset()))
-        .max(0.0);
         let total: f32 = line
             .words
             .iter()
@@ -1295,15 +1293,20 @@ impl UiState {
         if total <= 0.0 {
             return None;
         }
+        let p = self.karaoke_shown.clamp(0.0, 1.0);
         let mut acc = 0.0f32;
         for w in &line.words {
             let ww = Self::lyric_word_weight(&w.text);
             let (p0, p1) = (acc / total, (acc + ww) / total);
             acc += ww;
-            if eff_pos >= w.start && eff_pos < w.end {
-                let t = ((eff_pos - w.start) / 0.20).clamp(0.0, 1.0);
-                let anim = (1.0 - t).powi(2) as f32;
-                return Some((w.text.trim().to_string(), p0, p1, anim));
+            if p >= p0 && p < p1 {
+                let t = ((p - p0) / (p1 - p0).max(0.0001)).clamp(0.0, 1.0);
+                let anim = if t < 0.12 {
+                    t / 0.12
+                } else {
+                    (1.0 - t) / 0.88
+                };
+                return Some((w.text.trim().to_string(), p0, p1, anim.max(0.0)));
             }
         }
         None
@@ -16881,9 +16884,19 @@ fn draw_karaoke_word_glow(
     let wx = line_left + x0;
     let box_w = (x1 - x0) + 28.0;
     let anim = fx.anim.clamp(0.0, 1.0);
-    // Soft halo: four faint offset copies around the word.
-    let glow = Rgba::new(color.r, color.g, color.b, color.a * 0.5 * anim);
-    for (ox, oy) in [(-1.3f32, 0.0f32), (1.3, 0.0), (0.0, -1.3), (0.0, 1.3)] {
+    // Soft halo: faint offset copies of the word at the SAME font size (so the text layout is
+    // cached — no per-frame re-layout lag, and no second "pop" animation on top of the sweep).
+    let glow = Rgba::new(color.r, color.g, color.b, color.a * 0.30 * anim);
+    for (ox, oy) in [
+        (-1.5f32, 0.0f32),
+        (1.5, 0.0),
+        (0.0, -1.5),
+        (0.0, 1.5),
+        (-1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+        (1.0, -1.0),
+    ] {
         r.draw_text(
             fx.text,
             wx + ox,
@@ -16895,25 +16908,9 @@ fn draw_karaoke_word_glow(
             weight,
             glow,
             TextAlign::Left,
-            false,
+            crisp,
         );
     }
-    // Bright core that pops slightly larger right when the word starts.
-    let pop_sz = sz * (1.0 + 0.08 * anim);
-    let core = Rgba::new(1.0, 1.0, 1.0, color.a.min(1.0));
-    r.draw_text(
-        fx.text,
-        wx,
-        dy - (pop_sz - sz) * 0.45,
-        box_w,
-        line_h,
-        family,
-        pop_sz,
-        weight,
-        core,
-        TextAlign::Left,
-        crisp,
-    );
 }
 
 /// Draws a sequential line-by-line karaoke highlight overlay across a wrapped lyric block:
@@ -16947,6 +16944,10 @@ fn draw_wrapped_block_karaoke(
         .sum();
     if total_w <= 1.0 {
         return;
+    }
+    // Glow halo on the word being sung, drawn behind the crisp swept text.
+    if let Some(fx) = fx {
+        draw_karaoke_word_glow(r, block, x, y, w, h, family, weight, color, align, crisp, fx);
     }
     let mut rem = total_w * progress.clamp(0.0, 1.0);
     let line_h = if count == 1 {
@@ -17003,9 +17004,6 @@ fn draw_wrapped_block_karaoke(
             crisp,
         );
         r.pop_rect_clip();
-    }
-    if let Some(fx) = fx {
-        draw_karaoke_word_glow(r, block, x, y, w, h, family, weight, color, align, crisp, fx);
     }
 }
 
@@ -18202,7 +18200,7 @@ mod tests {
     }
 
     #[test]
-    fn karaoke_word_fx_targets_the_sung_word_with_a_decaying_pop() {
+    fn karaoke_word_fx_follows_the_sweep_progress() {
         let mut ui = make_test_ui(AppConfig::default());
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 10.0,
@@ -18222,28 +18220,32 @@ mod tests {
             word_synced: true,
         });
         ui.lyric_line_idx = Some(0);
-        // Right at the word start the pop is at full strength.
-        ui.display_pos_secs = 10.0;
+        let w1 = UiState::lyric_word_weight("Hello ");
+        let w2 = UiState::lyric_word_weight("world");
+        let total = w1 + w2;
+        // 6% into the first word: the glow is half way up its quick rise.
+        ui.karaoke_shown = w1 * 0.06 / total;
         let (t, p0, p1, anim) = ui.karaoke_word_fx().expect("active word");
         assert_eq!(t, "Hello");
-        assert!(p0.abs() < 0.01 && p1 > 0.3 && p1 < 0.7, "p0 = {p0}, p1 = {p1}");
-        assert!((anim - 1.0).abs() < 0.01, "anim = {anim}");
-        // 0.1s in: (1 - 0.5)^2 = 0.25.
-        ui.display_pos_secs = 10.1;
+        assert!(p0 < 0.01);
+        assert!((p1 - w1 / total).abs() < 0.01);
+        assert!((anim - 0.5).abs() < 0.05, "anim = {anim}");
+        // Peak at 12% of the word, then it fades to zero by the word's end.
+        ui.karaoke_shown = w1 * 0.12 / total;
         let (_, _, _, anim) = ui.karaoke_word_fx().expect("active word");
-        assert!((anim - 0.25).abs() < 0.02, "anim = {anim}");
-        // Later in the word the pop has faded out.
-        ui.display_pos_secs = 10.5;
+        assert!(anim > 0.95, "anim = {anim}");
+        ui.karaoke_shown = w1 * 0.9 / total;
         let (_, _, _, anim) = ui.karaoke_word_fx().expect("active word");
-        assert!(anim < 0.01, "anim = {anim}");
-        // In the pause between the words there is no active word.
-        ui.display_pos_secs = 12.0;
-        assert!(ui.karaoke_word_fx().is_none());
-        // Second word: the range starts after the first word's weight.
-        ui.display_pos_secs = 13.0;
-        let (t, p0, _, _) = ui.karaoke_word_fx().expect("active word");
+        assert!(anim < 0.15, "anim = {anim}");
+        // Second word glows once the sweep reaches it.
+        ui.karaoke_shown = (w1 + w2 * 0.12) / total;
+        let (t, p0, _, anim) = ui.karaoke_word_fx().expect("active word");
         assert_eq!(t, "world");
-        assert!(p0 > 0.4, "p0 = {p0}");
+        assert!((p0 - w1 / total).abs() < 0.01);
+        assert!(anim > 0.95, "anim = {anim}");
+        // At the very end of the line there is no active word.
+        ui.karaoke_shown = 1.0;
+        assert!(ui.karaoke_word_fx().is_none());
     }
 
     #[test]
