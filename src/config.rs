@@ -81,7 +81,7 @@ pub struct AppConfig {
     pub lyrics_expanded_font_scale: f32, // 0.80..1.80 independent font scale for expanded/hovered lyrics
     pub lyrics_expanded_karaoke: bool, // word-by-word highlight on the active line in the lyrics page
     pub lyrics_karaoke_style: String, // "soft" (feathered sweep) | "lift" (word grows, lifts, glows)
-    pub lyrics_karaoke_speed: String, // "fast" | "normal" | "slow" — the Lift word animation length
+    pub lyrics_karaoke_speed: String, // "fast" | "normal" | "slow" — the Lift spring stiffness (higher = snappier)
     pub lyrics_source_order: Vec<String>, // preferred lyric sources, first = tried first ("lrclib" | "netease" | "unison")
     pub lyrics_offset_secs: f32,      // -60.0..60.0s wired/default sync offset (+delays lyrics, -advances)
     pub lyrics_bt_offset_secs: f32,   // -60.0..60.0s automatic Bluetooth output sync offset

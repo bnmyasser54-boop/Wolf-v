@@ -552,6 +552,11 @@ pub struct UiState {
     karaoke_clock: f64,
     /// True while the sweep is rewinding after a real seek (keeps rewinding to the target).
     karaoke_rewinding: bool,
+    /// Per-word "Lift" spring state for the active lyric line:
+    /// `(word index, amount 0..1, velocity)`. Advanced every tick by
+    /// `advance_karaoke_lift` — a stateful spring (not a stateless function of the playback
+    /// clock) so position jitter can never make the word jump or shake.
+    karaoke_lift: Vec<(usize, f32, f32)>,
 
     // Ctrl+Space search bar (turns the compact pill into a search field)
     pub search_bar_open: bool,
@@ -778,6 +783,7 @@ impl UiState {
             karaoke_line: None,
             karaoke_clock: 0.0,
             karaoke_rewinding: false,
+            karaoke_lift: Vec::new(),
             search_bar_open: false,
             search_bar_buf: String::new(),
             search_bar_shortcut: None,
@@ -1281,21 +1287,97 @@ impl UiState {
         }
     }
 
-    /// How long a "Lift" word animation lasts at the chosen speed (seconds).
-    fn karaoke_lift_secs(&self) -> f64 {
+    /// Spring stiffness of the "Lift" word animation at the chosen speed. Higher = the word
+    /// grows/glows faster once it starts being sung. The spring is critically damped, so
+    /// every value settles without overshoot or oscillation.
+    fn karaoke_lift_stiffness(&self) -> f32 {
         match self.config.lyrics_karaoke_speed.as_str() {
-            "fast" => KARAOKE_LIFT_MIN_SECS * 0.6,
-            "slow" => KARAOKE_LIFT_MIN_SECS * 1.5,
-            _ => KARAOKE_LIFT_MIN_SECS,
+            "fast" => 260.0,
+            "slow" => 80.0,
+            _ => 150.0,
         }
     }
 
-    /// Every word whose "Lift" animation is still running, so several can move at once.
-    /// The envelope is timed by the clock — at least `KARAOKE_LIFT_MIN_SECS` per word — so a
-    /// short word does not shake the whole scale/lift/glow in a few hundred milliseconds.
+    /// Advances every running "Lift" word spring by `dt` seconds (frame-rate independent).
+    ///
+    /// The word being sung right now targets amount 1; every other word targets 0 and
+    /// settles back smoothly. Because the motion is *integrated* (position + velocity)
+    /// instead of evaluated as a stateless function of the playback clock, position
+    /// jitter can never make a word jump: at worst the target flips for a frame and the
+    /// spring barely notices. A word sung only briefly also never reaches full amplitude
+    /// — its peak is naturally limited by how long it was active — so fast lyrics (and
+    /// several words settling at once) cannot make the line shake.
+    fn advance_karaoke_lift(&mut self, dt: f32) {
+        // "pop" was the previous name of this style in a saved config.
+        if !matches!(self.config.lyrics_karaoke_style.as_str(), "lift" | "pop") {
+            self.karaoke_lift.clear();
+            return;
+        }
+        let Some(idx) = self.lyric_line_idx else {
+            self.karaoke_lift.clear();
+            return;
+        };
+        let clock = self.karaoke_clock;
+        let (active, word_count) = match self.lyrics.lines.get(idx) {
+            Some(line) => (
+                line.words
+                    .iter()
+                    .position(|w| clock >= w.start && clock < w.end),
+                line.words.len(),
+            ),
+            None => (None, 0),
+        };
+        if word_count == 0 {
+            self.karaoke_lift.clear();
+            return;
+        }
+        if let Some(ai) = active {
+            if !self.karaoke_lift.iter().any(|(wi, _, _)| *wi == ai) {
+                self.karaoke_lift.push((ai, 0.0, 0.0));
+            }
+        }
+        let dt = dt.clamp(0.0, 0.05);
+        if dt <= 0.0 {
+            return;
+        }
+        let k = self.karaoke_lift_stiffness();
+        let c = 2.0 * k.sqrt(); // critically damped: fastest settle with no overshoot
+        // Substep so the integration stays stable (and frame-rate independent) even at low FPS.
+        let steps = ((dt / (1.0 / 60.0)).ceil() as u32).clamp(1, 4);
+        let h = dt / steps as f32;
+        self.karaoke_lift.retain_mut(|(wi, amount, vel)| {
+            if *wi >= word_count {
+                return false;
+            }
+            let target = if Some(*wi) == active { 1.0 } else { 0.0 };
+            for _ in 0..steps {
+                let acc = k * (target - *amount) - c * *vel;
+                *vel += acc * h;
+                *amount += *vel * h;
+            }
+            // A critically damped spring never overshoots from rest; clamp anyway so a
+            // transferred velocity (e.g. right after a seek) can never push it past rest.
+            if *amount < 0.0 {
+                *amount = 0.0;
+                *vel = (*vel).max(0.0);
+            } else if *amount > 1.0 {
+                *amount = 1.0;
+                *vel = (*vel).min(0.0);
+            }
+            target > 0.0 || *amount > 0.002 || (*vel).abs() > 0.01
+        });
+    }
+
+    /// Every word whose "Lift" spring is visibly running right now, with its current
+    /// scale/glow amounts. The springs themselves (see `advance_karaoke_lift`) guarantee
+    /// the motion is smooth: an amount only ever changes by spring integration over time,
+    /// never by a jump in the playback clock.
     fn karaoke_lift_fxs(&self) -> Vec<KaraokeWordFx<'_>> {
         // "pop" was the previous name of this style in a saved config.
         if !matches!(self.config.lyrics_karaoke_style.as_str(), "lift" | "pop") {
+            return Vec::new();
+        }
+        if self.karaoke_lift.is_empty() {
             return Vec::new();
         }
         let Some(idx) = self.lyric_line_idx else {
@@ -1315,26 +1397,23 @@ impl UiState {
         if total <= 0.0 {
             return Vec::new();
         }
-        let eff_pos = self.karaoke_clock;
-        let min_secs = self.karaoke_lift_secs();
-        let mut out: Vec<KaraokeWordFx<'_>> = Vec::new();
+        // Weight range [p0, p1) of every word, by index.
+        let mut bounds: Vec<(f32, f32)> = Vec::with_capacity(line.words.len());
         let mut acc = 0.0f32;
-        for (wi, w) in line.words.iter().enumerate() {
+        for w in &line.words {
             let ww = Self::lyric_word_weight(&w.text);
-            let (p0, p1) = (acc / total, (acc + ww) / total);
+            bounds.push((acc / total, (acc + ww) / total));
             acc += ww;
-            let word_dur = (w.end - w.start).max(0.0);
-            let dur = word_dur.max(min_secs);
-            let elapsed = eff_pos - w.start;
-            if elapsed < 0.0 || elapsed >= dur {
+        }
+        let mut out = Vec::new();
+        for &(wi, amount, _) in &self.karaoke_lift {
+            if amount <= 0.003 {
                 continue;
             }
-            let t = (elapsed / dur) as f32;
-            let (mut scale, glow) = karaoke_lift_env(t);
-            if word_dur < KARAOKE_LIFT_EMPHASIZE_MIN_SECS {
-                // Short word: keep only the glow (the sweep already marks it).
-                scale = 1.0;
-            }
+            let Some(w) = line.words.get(wi) else {
+                continue;
+            };
+            let (p0, p1) = bounds[wi];
             let text = w.text.trim();
             let occurrence = line.words[..wi]
                 .iter()
@@ -1345,23 +1424,11 @@ impl UiState {
                 occurrence,
                 p0,
                 p1,
-                scale,
-                glow,
+                scale: 1.0 + (KARAOKE_LIFT_PEAK_SCALE - 1.0) * amount,
+                glow: amount,
             });
         }
-        // At most 3 words animate at once (each costs two scaled text draws per frame). Older
-        // ones are only dropped once they are back at ~1.0, so nothing pops.
-        const MAX_LIFT_WORDS: usize = 3;
-        if out.len() > MAX_LIFT_WORDS {
-            let cut = out.len() - MAX_LIFT_WORDS;
-            let mut kept: Vec<KaraokeWordFx<'_>> = Vec::with_capacity(MAX_LIFT_WORDS + 1);
-            for (i, f) in out.into_iter().enumerate() {
-                if i >= cut || f.scale > 1.004 {
-                    kept.push(f);
-                }
-            }
-            out = kept;
-        }
+        out.sort_by(|a, b| a.p0.total_cmp(&b.p0));
         out
     }
 
@@ -1377,6 +1444,7 @@ impl UiState {
             self.karaoke_shown = target.min(0.05);
             self.karaoke_clock = eff;
             self.karaoke_rewinding = false;
+            self.karaoke_lift.clear();
             return;
         }
         if dt <= 0.0 {
@@ -1391,6 +1459,9 @@ impl UiState {
         } else if d < -0.25 {
             self.karaoke_clock += d * (1.0 - (-dt64 * 8.0).exp());
         }
+        // "Lift" springs run on the same smoothed clock, but integrated — the spring
+        // itself absorbs any remaining clock jitter (see `advance_karaoke_lift`).
+        self.advance_karaoke_lift(dt);
         // Forward: follow quickly. Tiny backward corrections (SMTC anchor jitter) are ignored so
         // the highlight never rewinds; a real seek rewinds smoothly (slower than forward).
         let diff = target - self.karaoke_shown;
@@ -16960,52 +17031,16 @@ pub struct KaraokeWordFx<'a> {
     pub occurrence: usize,
     pub p0: f32,
     pub p1: f32,
-    /// Scale: rests at 1.0, peaks at 1.035, back to 1.0.
+    /// Scale: rests at 1.0, peaks at `KARAOKE_LIFT_PEAK_SCALE` while sung, back to 1.0.
     pub scale: f32,
-    /// Glow envelope 0..1 (0 → 1 at 15% → 1 at 60% → 0).
+    /// Glow amount 0..1 — the same spring amount as the scale, so both always move together.
     pub glow: f32,
 }
 
-/// Shortest time a "Lift" word animation lasts (seconds). AMLL uses `max(1000ms, word length)`
-/// for the same reason: a 0.2s word would otherwise finish the whole scale/lift/glow envelope
-/// in a blink and read as a fast shake.
-const KARAOKE_LIFT_MIN_SECS: f64 = 1.8;
-
-/// Words shorter than this only glow — no scale or lift. In fast lyrics every word would
-/// otherwise start its own grow/shrink at a different phase, which reads as the line shaking.
-const KARAOKE_LIFT_EMPHASIZE_MIN_SECS: f64 = 0.45;
-
-/// Per-syllable envelope for the "Lift" style, following the curves used by the
-/// beautiful-lyrics renderer (SyllableVocals): a scale that grows from 0.95 to 1.025 and
-/// settles at 1.0, a small upward drift, and a glow that rises fast, holds, then fades.
-/// `t` runs 0..1 across the word.
-fn karaoke_lift_env(t: f32) -> (f32, f32) {
-    let t = t.clamp(0.0, 1.0);
-    // Smoothstep so the motion starts and ends with zero velocity (no jerk).
-    let ease = |x: f32| {
-        let x = x.clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
-    };
-    // Scale rests at 1.0 — a word must not jump smaller the moment it becomes active — grows
-    // to 1.03 over the first 40% of its animation, then settles back slowly over the other
-    // 60% (a quick return read as a tremble: the word looked like it was shaking).
-    // (No vertical lift: the renderer rounds text y to whole pixels, so a sub-pixel rise
-    // snapped a full pixel up and down and read as a hard shake.)
-    const PEAK: f32 = 1.025;
-    let scale = if t < 0.5 {
-        1.0 + (PEAK - 1.0) * ease(t / 0.5)
-    } else {
-        PEAK - (PEAK - 1.0) * ease((t - 0.5) / 0.5)
-    };
-    let glow = if t < 0.15 {
-        ease(t / 0.15)
-    } else if t < 0.6 {
-        1.0
-    } else {
-        1.0 - ease((t - 0.6) / 0.4)
-    };
-    (scale, glow)
-}
+/// Peak scale of a fully lifted word. Kept small on purpose: the emphasis must read as a
+/// gentle swell from the baseline, never as a jump — a larger scale on small pill text
+/// magnifies every rasterization step into visible shaking.
+const KARAOKE_LIFT_PEAK_SCALE: f32 = 1.03;
 
 /// Finds the `occurrence`-th copy of `word` inside `line`, as a byte range.
 fn find_word_span(line: &str, word: &str, occurrence: usize) -> Option<(usize, usize)> {
@@ -17205,7 +17240,10 @@ fn draw_wrapped_block_karaoke(
                 let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
                 if wx < lit_x {
                     let pivot_x = wx + word_w * 0.5;
-                    let pivot_y = text_y + text_h * 0.5;
+                    // Scale from the baseline (bottom of the text box), not the centre:
+                    // the word swells upward from its baseline and never bobs up/down,
+                    // which otherwise reads as shaking on small pill text.
+                    let pivot_y = text_y + text_h;
                     // The gradient brush lives in the transformed space, so pre-divide by the
                     // scale: the lit edge then stays exactly on the sweep line while the word
                     // grows (no drift of the highlight inside the word).
@@ -17227,7 +17265,9 @@ fn draw_wrapped_block_karaoke(
                             TextAlign::Left,
                             lit_scaled,
                             fade_scaled,
-                            f.scale * 1.05,
+                            // Same scale as the word itself: a differently scaled bloom
+                            // layer shimmers against the word edges as it grows.
+                            f.scale,
                             pivot_x,
                             pivot_y,
                         );
@@ -18478,126 +18518,164 @@ mod tests {
         assert!(!ui.search_bar_open);
     }
 
-    #[test]
-    fn karaoke_lift_envelope_rests_at_one_and_eases_in_out() {
-        // Rest state: no scale, no glow — a word never jumps when it becomes active.
-        let (s0, g0) = karaoke_lift_env(0.0);
-        assert!((s0 - 1.0).abs() < 0.001);
-        assert!(g0.abs() < 0.001);
-        // Peak at 50%: 1.025 scale, glow holding at 1 until 60% then fading.
-        let (sp, gp) = karaoke_lift_env(0.5);
-        assert!((sp - 1.025).abs() < 0.001, "sp = {sp}");
-        assert!(gp > 0.99, "gp = {gp}");
-        // Smoothstep: half way up the rise is exactly half the amplitude.
-        let (sh, _) = karaoke_lift_env(0.25);
-        assert!((sh - 1.0125).abs() < 0.001, "sh = {sh}");
-        // The settle back is as slow as the rise (no tremble): at 70% it is still above 1.01.
-        assert!(karaoke_lift_env(0.7).0 > 1.01);
-        // Back to rest at the end.
-        let (s1, g1) = karaoke_lift_env(1.0);
-        assert!((s1 - 1.0).abs() < 0.001);
-        assert!(g1.abs() < 0.001);
-        // Monotonic rise to the peak, then monotonic fall.
-        let mut prev = 0.0;
-        for i in 0..=50 {
-            let sc = karaoke_lift_env(i as f32 / 100.0).0;
-            assert!(sc >= prev - 0.0001);
-            prev = sc;
-        }
-        prev = 1.1;
-        for i in 50..=100 {
-            let sc = karaoke_lift_env(i as f32 / 100.0).0;
-            assert!(sc <= prev + 0.0001);
-            prev = sc;
-        }
-        // Glow peaks by 15% and holds until 60%.
-        assert!(karaoke_lift_env(0.15).1 > 0.99);
-        assert!(karaoke_lift_env(0.45).1 > 0.99);
-    }
-
-    #[test]
-    fn karaoke_lift_fx_runs_on_the_clock_with_a_minimum_duration() {
+    fn lift_test_ui(words: Vec<(f64, f64, &str)>) -> UiState {
         let cfg = AppConfig {
             lyrics_karaoke_style: "lift".to_string(),
             ..Default::default()
         };
-        let hw = HardwareProfile {
-            detected_refresh_hz: 60,
-            effective_fps_target: 60,
-            effective_hit_test_hz: 60,
-            cpu_cores: 4,
-            total_ram_gb: 8.0,
-            app_ram_mb: 10.0,
-        };
-        let mut ui = UiState::new(cfg, hw);
-        // Two long notes, so both get the full scale/lift/glow.
+        let mut ui = make_test_ui(cfg);
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 10.0,
-            text: "Hello world".to_string(),
-            words: vec![
-                crate::lyrics::LyricWord {
-                    start: 10.0,
-                    end: 10.6,
-                    text: "Hello ".to_string(),
-                },
-                crate::lyrics::LyricWord {
-                    start: 10.6,
-                    end: 11.2,
-                    text: "world".to_string(),
-                },
-            ],
+            text: words.iter().map(|w| w.2).collect::<Vec<_>>().join(" "),
+            words: words
+                .into_iter()
+                .map(|(start, end, text)| crate::lyrics::LyricWord {
+                    start,
+                    end,
+                    text: text.to_string(),
+                })
+                .collect(),
             word_synced: true,
         });
         ui.lyric_line_idx = Some(0);
-        // At the word's start: rest state (no jump).
-        ui.karaoke_clock = 10.0;
-        let fx = ui.karaoke_lift_fxs();
-        assert_eq!(fx.len(), 1);
-        assert_eq!(fx[0].text, "Hello");
-        assert!((fx[0].scale - 1.0).abs() < 0.01, "scale = {}", fx[0].scale);
-        assert!(fx[0].glow < 0.01);
-        // 0.45s in: still animating even though the word itself is 0.6s and the envelope
-        // lasts at least KARAOKE_LIFT_MIN_SECS (1.8s) — t = 0.25.
-        ui.karaoke_clock = 10.45;
-        let fx = ui.karaoke_lift_fxs();
-        assert_eq!(fx.len(), 1);
-        assert!(fx[0].scale > 1.01 && fx[0].scale < 1.026, "scale = {}", fx[0].scale);
-        // 0.75s in: the first word is settling while the second has started — two at once.
-        ui.karaoke_clock = 10.75;
-        let fx = ui.karaoke_lift_fxs();
-        assert_eq!(fx.len(), 2, "both words animate at once");
-        assert_eq!(fx[1].text, "world");
-        assert!(fx[1].glow > 0.5, "glow = {}", fx[1].glow);
-        // 1.9s after a word started its animation is over, the next one is still running.
-        ui.karaoke_clock = 11.9;
-        let fx = ui.karaoke_lift_fxs();
-        assert!(fx.iter().all(|f| f.text != "Hello"), "Hello finished");
-        assert!(fx.iter().any(|f| f.text == "world"));
-        // Well past the line: nothing animates.
-        ui.karaoke_clock = 14.0;
+        ui.karaoke_line = Some(0);
+        ui
+    }
+
+    fn lift_amount(ui: &UiState, wi: usize) -> f32 {
+        ui.karaoke_lift
+            .iter()
+            .find(|(w, _, _)| *w == wi)
+            .map(|(_, a, _)| *a)
+            .unwrap_or(0.0)
+    }
+
+    #[test]
+    fn karaoke_lift_spring_rises_without_overshoot_and_settles() {
+        let mut ui = lift_test_ui(vec![(10.0, 11.0, "Hello"), (11.0, 12.0, "world")]);
+        // Before the word starts: nothing animates.
+        ui.karaoke_clock = 9.5;
+        ui.advance_karaoke_lift(1.0 / 60.0);
         assert!(ui.karaoke_lift_fxs().is_empty());
-        // A short word only glows — it never changes size or position.
-        ui.lyrics.lines[0].words[0].end = 10.25;
+
+        // Inside "Hello": the amount rises monotonically and never passes 1 — a critically
+        // damped spring has no overshoot, and overshoot is what reads as shaking.
         ui.karaoke_clock = 10.1;
+        let mut prev = 0.0f32;
+        for _ in 0..120 {
+            ui.advance_karaoke_lift(1.0 / 60.0);
+            let amt = lift_amount(&ui, 0);
+            assert!(amt >= prev - 1e-6, "rise must be monotonic: {amt} < {prev}");
+            assert!(amt <= 1.0, "no overshoot past full lift: {amt}");
+            prev = amt;
+        }
+        assert!(prev > 0.99, "settles at full lift, got {prev}");
         let fx = ui.karaoke_lift_fxs();
         assert_eq!(fx.len(), 1);
-        assert!((fx[0].scale - 1.0).abs() < 0.001, "scale = {}", fx[0].scale);
-        assert!(fx[0].glow > 0.1, "glow = {}", fx[0].glow);
-        // The soft style has no lift effect.
+        assert!((fx[0].scale - KARAOKE_LIFT_PEAK_SCALE).abs() < 0.001);
+        assert!(fx[0].glow > 0.99);
+
+        // Transfer to "world": Hello decays smoothly back to rest (never below 0) and is
+        // pruned once settled, while world rises to full lift.
+        ui.karaoke_clock = 11.1;
+        let mut hello_prev = 1.0f32;
+        for _ in 0..180 {
+            ui.advance_karaoke_lift(1.0 / 60.0);
+            let amt = lift_amount(&ui, 0);
+            assert!(amt <= hello_prev + 1e-6, "decay must be monotonic");
+            assert!(amt >= 0.0, "no undershoot below rest: {amt}");
+            hello_prev = amt;
+        }
+        assert!(
+            ui.karaoke_lift.iter().all(|(wi, _, _)| *wi != 0),
+            "Hello spring pruned after settling"
+        );
+        let fx = ui.karaoke_lift_fxs();
+        assert!(fx.iter().any(|f| f.text == "world"));
+        assert!(fx.iter().all(|f| f.text != "Hello"));
+    }
+
+    #[test]
+    fn karaoke_lift_spring_is_frame_rate_independent() {
+        let run = |dt: f32, steps: usize| -> f32 {
+            let mut ui = lift_test_ui(vec![(10.0, 12.0, "Hello")]);
+            ui.karaoke_clock = 10.1;
+            for _ in 0..steps {
+                ui.advance_karaoke_lift(dt);
+            }
+            lift_amount(&ui, 0)
+        };
+        // The same 0.5s of animation at 60fps, 240fps and a coarse 20fps must agree —
+        // the motion cannot depend on (or fight with) the frame rate.
+        let at_60 = run(1.0 / 60.0, 30);
+        let at_240 = run(1.0 / 240.0, 120);
+        let at_20 = run(0.05, 10);
+        assert!((at_60 - at_240).abs() < 0.02, "60fps={at_60} 240fps={at_240}");
+        assert!((at_60 - at_20).abs() < 0.05, "60fps={at_60} 20fps={at_20}");
+    }
+
+    #[test]
+    fn karaoke_lift_never_jumps_and_short_words_stay_gentle() {
+        // Simulate playback: the clock advances with dt while the springs integrate —
+        // including the hand-over where one word settles while the next rises.
+        let mut ui = lift_test_ui(vec![
+            (10.0, 10.25, "a"),
+            (10.25, 10.9, "bb"),
+            (10.9, 11.4, "ccc"),
+        ]);
+        ui.karaoke_clock = 10.0;
+        let dt = 1.0 / 60.0;
+        let mut prev_amt = [0.0f32; 3];
+        let mut peak_short_scale = 1.0f32;
+        for _ in 0..180 {
+            ui.karaoke_clock += dt as f64;
+            ui.advance_karaoke_lift(dt);
+            for (wi, prev) in prev_amt.iter_mut().enumerate() {
+                let amt = lift_amount(&ui, wi);
+                // No per-frame jump: the critically damped spring's fastest possible
+                // move in one 60fps frame is ~0.075 of full lift. Anything bigger
+                // would be a discontinuity — the shake this design eliminates.
+                assert!(
+                    (amt - *prev).abs() < 0.09,
+                    "word {wi} jumped {prev} -> {amt} in one frame"
+                );
+                assert!((0.0..=1.0).contains(&amt), "amount in range: {amt}");
+                *prev = amt;
+                if wi == 0 {
+                    let s = 1.0 + (KARAOKE_LIFT_PEAK_SCALE - 1.0) * amt;
+                    peak_short_scale = peak_short_scale.max(s);
+                }
+            }
+            for f in ui.karaoke_lift_fxs() {
+                assert!(f.scale >= 1.0 && f.scale <= KARAOKE_LIFT_PEAK_SCALE);
+                assert!((0.0..=1.0).contains(&f.glow));
+            }
+        }
+        // The 0.25s word was active too briefly to reach full lift — its peak is
+        // naturally limited, so fast lyrics swell gently instead of shaking.
+        assert!(
+            peak_short_scale < KARAOKE_LIFT_PEAK_SCALE - 0.002,
+            "short word peaked at {peak_short_scale}"
+        );
+        // Well past the line everything has settled and been pruned.
+        assert!(ui.karaoke_lift_fxs().is_empty());
+        // The soft style has no lift effect (and clears any running springs).
         ui.config.lyrics_karaoke_style = "soft".to_string();
+        ui.advance_karaoke_lift(dt);
+        assert!(ui.karaoke_lift.is_empty());
         assert!(ui.karaoke_lift_fxs().is_empty());
     }
 
     #[test]
-    fn karaoke_speed_setting_changes_the_lift_duration() {
+    fn karaoke_speed_setting_changes_the_lift_stiffness() {
         let mut ui = make_test_ui(AppConfig::default());
-        assert!((ui.karaoke_lift_secs() - 1.8).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 150.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("fast"));
-        assert!((ui.karaoke_lift_secs() - 1.08).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 260.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("slow"));
-        assert!((ui.karaoke_lift_secs() - 2.7).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 80.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("normal"));
-        assert!((ui.karaoke_lift_secs() - 1.8).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 150.0).abs() < 0.001);
     }
 
     #[test]
