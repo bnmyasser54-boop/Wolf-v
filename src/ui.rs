@@ -1330,11 +1330,10 @@ impl UiState {
                 continue;
             }
             let t = (elapsed / dur) as f32;
-            let (mut scale, mut lift_em, glow) = karaoke_lift_env(t);
+            let (mut scale, glow) = karaoke_lift_env(t);
             if word_dur < KARAOKE_LIFT_EMPHASIZE_MIN_SECS {
                 // Short word: keep only the glow (the sweep already marks it).
                 scale = 1.0;
-                lift_em = 0.0;
             }
             let text = w.text.trim();
             let occurrence = line.words[..wi]
@@ -1347,7 +1346,6 @@ impl UiState {
                 p0,
                 p1,
                 scale,
-                lift_em,
                 glow,
             });
         }
@@ -16949,10 +16947,8 @@ pub struct KaraokeWordFx<'a> {
     pub occurrence: usize,
     pub p0: f32,
     pub p1: f32,
-    /// Scale: 0.95 → 1.025 (at 70% of the word) → 1.0.
+    /// Scale: rests at 1.0, peaks at 1.035, back to 1.0.
     pub scale: f32,
-    /// Vertical lift in em (negative = up).
-    pub lift_em: f32,
     /// Glow envelope 0..1 (0 → 1 at 15% → 1 at 60% → 0).
     pub glow: f32,
 }
@@ -16970,7 +16966,7 @@ const KARAOKE_LIFT_EMPHASIZE_MIN_SECS: f64 = 0.45;
 /// beautiful-lyrics renderer (SyllableVocals): a scale that grows from 0.95 to 1.025 and
 /// settles at 1.0, a small upward drift, and a glow that rises fast, holds, then fades.
 /// `t` runs 0..1 across the word.
-fn karaoke_lift_env(t: f32) -> (f32, f32, f32) {
+fn karaoke_lift_env(t: f32) -> (f32, f32) {
     let t = t.clamp(0.0, 1.0);
     // Smoothstep so the motion starts and ends with zero velocity (no jerk).
     let ease = |x: f32| {
@@ -16979,16 +16975,12 @@ fn karaoke_lift_env(t: f32) -> (f32, f32, f32) {
     };
     // Scale rests at 1.0 — a word must not jump smaller the moment it becomes active — grows
     // to 1.035 at 65% of its animation and settles back to 1.0.
+    // (No vertical lift: the renderer rounds text y to whole pixels, so a sub-pixel rise
+    // snapped a full pixel up and down and read as a hard shake.)
     let scale = if t < 0.65 {
         1.0 + 0.035 * ease(t / 0.65)
     } else {
         1.035 - 0.035 * ease((t - 0.65) / 0.35)
-    };
-    // Gentle upward drift: 0 → -1/60 em at 85% → 0.
-    let y_em = if t < 0.85 {
-        (-1.0 / 60.0) * ease(t / 0.85)
-    } else {
-        (-1.0 / 60.0) * (1.0 - ease((t - 0.85) / 0.15))
     };
     let glow = if t < 0.15 {
         ease(t / 0.15)
@@ -16997,7 +16989,7 @@ fn karaoke_lift_env(t: f32) -> (f32, f32, f32) {
     } else {
         1.0 - ease((t - 0.6) / 0.4)
     };
-    (scale, y_em, glow)
+    (scale, glow)
 }
 
 /// Finds the `occurrence`-th copy of `word` inside `line`, as a byte range.
@@ -17197,16 +17189,20 @@ fn draw_wrapped_block_karaoke(
                 let wx = line_left + r.measure_text_width(&line[..cs], family, sz, weight);
                 let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
                 if wx < lit_x {
-                    let dy_px = f.lift_em * sz;
                     let pivot_x = wx + word_w * 0.5;
-                    let pivot_y = text_y + dy_px + text_h * 0.5;
+                    let pivot_y = text_y + text_h * 0.5;
+                    // The gradient brush lives in the transformed space, so pre-divide by the
+                    // scale: the lit edge then stays exactly on the sweep line while the word
+                    // grows (no drift of the highlight inside the word).
+                    let lit_scaled = pivot_x + (lit_x - pivot_x) / f.scale.max(0.01);
+                    let fade_scaled = fade / f.scale.max(0.01);
                     if f.glow > 0.02 {
                         let bloom =
                             Rgba::new(color.r, color.g, color.b, color.a * 0.35 * f.glow);
                         r.draw_text_hgradient_scaled(
                             word,
                             wx,
-                            text_y + dy_px,
+                            text_y,
                             word_w + 24.0,
                             text_h,
                             family,
@@ -17214,8 +17210,8 @@ fn draw_wrapped_block_karaoke(
                             weight,
                             bloom,
                             TextAlign::Left,
-                            lit_x,
-                            fade,
+                            lit_scaled,
+                            fade_scaled,
                             f.scale * 1.05,
                             pivot_x,
                             pivot_y,
@@ -17224,7 +17220,7 @@ fn draw_wrapped_block_karaoke(
                     r.draw_text_hgradient_scaled(
                         word,
                         wx,
-                        text_y + dy_px,
+                        text_y,
                         word_w + 24.0,
                         text_h,
                         family,
@@ -17232,8 +17228,8 @@ fn draw_wrapped_block_karaoke(
                         weight,
                         color,
                         TextAlign::Left,
-                        lit_x,
-                        fade,
+                        lit_scaled,
+                        fade_scaled,
                         f.scale,
                         pivot_x,
                         pivot_y,
@@ -18469,23 +18465,20 @@ mod tests {
 
     #[test]
     fn karaoke_lift_envelope_rests_at_one_and_eases_in_out() {
-        // Rest state: no scale, no lift, no glow — a word never jumps when it becomes active.
-        let (s0, y0, g0) = karaoke_lift_env(0.0);
+        // Rest state: no scale, no glow — a word never jumps when it becomes active.
+        let (s0, g0) = karaoke_lift_env(0.0);
         assert!((s0 - 1.0).abs() < 0.001);
-        assert!(y0.abs() < 0.001);
         assert!(g0.abs() < 0.001);
-        // Peak at 65%: 1.035 scale, lifted upward, glow holding at 1 until 60% then fading.
-        let (sp, yp, gp) = karaoke_lift_env(0.65);
+        // Peak at 65%: 1.035 scale, glow holding at 1 until 60% then fading.
+        let (sp, gp) = karaoke_lift_env(0.65);
         assert!((sp - 1.035).abs() < 0.001, "sp = {sp}");
-        assert!(yp < 0.0, "lifted upward at 65%: {yp}");
         assert!(gp > 0.9, "gp = {gp}");
         // Smoothstep: half way up the rise is exactly half the amplitude.
-        let (sh, _, _) = karaoke_lift_env(0.325);
+        let (sh, _) = karaoke_lift_env(0.325);
         assert!((sh - 1.0175).abs() < 0.001, "sh = {sh}");
         // Back to rest at the end.
-        let (s1, y1, g1) = karaoke_lift_env(1.0);
+        let (s1, g1) = karaoke_lift_env(1.0);
         assert!((s1 - 1.0).abs() < 0.001);
-        assert!(y1.abs() < 0.001);
         assert!(g1.abs() < 0.001);
         // Monotonic rise to the peak, then monotonic fall.
         let mut prev = 0.0;
@@ -18501,8 +18494,8 @@ mod tests {
             prev = sc;
         }
         // Glow peaks by 15% and holds until 60%.
-        assert!(karaoke_lift_env(0.15).2 > 0.99);
-        assert!(karaoke_lift_env(0.45).2 > 0.99);
+        assert!(karaoke_lift_env(0.15).1 > 0.99);
+        assert!(karaoke_lift_env(0.45).1 > 0.99);
     }
 
     #[test]
@@ -18572,7 +18565,6 @@ mod tests {
         let fx = ui.karaoke_lift_fxs();
         assert_eq!(fx.len(), 1);
         assert!((fx[0].scale - 1.0).abs() < 0.001, "scale = {}", fx[0].scale);
-        assert!(fx[0].lift_em.abs() < 0.0001);
         assert!(fx[0].glow > 0.1, "glow = {}", fx[0].glow);
         // The soft style has no lift effect.
         ui.config.lyrics_karaoke_style = "soft".to_string();
