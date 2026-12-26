@@ -222,7 +222,13 @@ impl LyricsController {
             0
         };
         let vid_clean = video_id.map(str::trim).filter(|v| is_valid_yt_video_id(v));
-        let cache_key = format!("{track_key}|{dur_bucket}|{}", vid_clean.unwrap_or(""));
+        // The source order is part of the key: reordering the sources in the panel must
+        // actually re-fetch instead of serving the lyrics cached for the old order.
+        let order_tag = fnv1a_64(&self.source_order.join(","));
+        let cache_key = format!(
+            "{track_key}|{dur_bucket}|{}|{order_tag:016x}",
+            vid_clean.unwrap_or("")
+        );
         if cache_key == self.last_requested_key {
             return;
         }
@@ -1668,7 +1674,10 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 12;
+/// Bumped whenever the fetch pipeline changes in a way that makes older cached entries worse:
+/// v13 — sources are now walked in the user's order and word-synced lyrics win over line-only,
+/// so cached line-only entries from older builds must be re-fetched once.
+const DISK_CACHE_VERSION: u32 = 13;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -3385,110 +3394,6 @@ fn fetch_youlyplus_lyrics(
     }
 }
 
-/// Second-chance lookup for **word-level** lyrics when the primary source was line-only:
-/// Unison community lyrics (TTML spans) by YouTube video id, then NetEase `yrc`.
-/// Returns `Some(lines)` only when the result really carries word timings.
-fn fetch_word_synced_lyrics(
-    http: &mut WinHttpClient,
-    raw_title: &str,
-    raw_artist: &str,
-    duration_secs: f64,
-    video_id: Option<&str>,
-    source_order: &[String],
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<Vec<LyricLine>> {
-    let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
-    let clean_title = truncate_chars(&raw_ct, 160);
-    let clean_artist = truncate_chars(&raw_ca, 120);
-    if clean_title.is_empty() || cancelled() {
-        return None;
-    }
-
-    // Word-synced sources in the user's preferred order (missing ones are appended).
-    let order = effective_source_order(source_order);
-
-    for src in order.iter().map(String::as_str) {
-        if cancelled() {
-            return None;
-        }
-        if src == SOURCE_LRCLIB {
-            continue;
-        }
-        match src {
-            SOURCE_UNISON => {
-                // Community word-synced lyrics, keyed by YouTube video id.
-                let vid = video_id
-                    .map(str::to_string)
-                    .filter(|v| is_valid_yt_video_id(v))
-                    .or_else(|| {
-                        if cancelled() {
-                            None
-                        } else {
-                            resolve_youtube_video_id(
-                                http,
-                                raw_title,
-                                &clean_title,
-                                &clean_artist,
-                                duration_secs,
-                            )
-                        }
-                    });
-                if let Some(vid) = vid {
-                    if !cancelled() {
-                        let (mut u_lines, exact_vid, _clean) = fetch_unison_by_video_id(
-                            http,
-                            &vid,
-                            &clean_title,
-                            &clean_artist,
-                            duration_secs,
-                        );
-                        if has_real_word_timing(&u_lines) {
-                            if !exact_vid && !cancelled() {
-                                maybe_align_mv_lyrics(
-                                    http,
-                                    &mut u_lines,
-                                    None,
-                                    raw_title,
-                                    &clean_title,
-                                    &clean_artist,
-                                    duration_secs,
-                                    "",
-                                    Some(&vid),
-                                );
-                            }
-                            return Some(u_lines);
-                        }
-                    }
-                }
-            }
-            SOURCE_NETEASE => {
-                if !clean_artist.is_empty() && !cancelled() {
-                    let (lines, _ok) =
-                        fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
-                    if has_real_word_timing(&lines) {
-                        return Some(lines);
-                    }
-                }
-            }
-            SOURCE_YOULYPLUS => {
-                let lines = fetch_youlyplus_lyrics(http, &clean_title, &clean_artist, "", duration_secs);
-                if has_real_word_timing(&lines) {
-                    return Some(lines);
-                }
-            }
-            SOURCE_BETTERLYRICS => {
-                let lines =
-                    fetch_betterlyrics_lyrics(http, &clean_title, &clean_artist, "", duration_secs);
-                if has_real_word_timing(&lines) {
-                    return Some(lines);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Checks every lyric source for the current track (sources panel): found? word-synced?
 fn probe_lyrics_sources(
     http: &mut WinHttpClient,
@@ -3590,6 +3495,48 @@ fn probe_lyrics_sources(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How long the fetch may keep trying further sources after it already has a line-only result
+/// (seconds). The first source is always tried; this only bounds the hunt for word-synced lyrics.
+const LYRICS_FETCH_BUDGET_SECS: f64 = 5.0;
+
+/// True when the playing source looks like YouTube (so resolving a YouTube video id for the
+/// Unison lookup is worth the extra search request). Spotify / Apple Music / etc. skip it.
+fn source_looks_youtube(source_hint: &str, raw_title: &str, video_id: Option<&str>) -> bool {
+    if video_id.is_some() {
+        return true;
+    }
+    let hint_low = source_hint.to_ascii_lowercase();
+    let non_yt = [
+        "spotify",
+        "soundcloud",
+        "apple music",
+        "music.apple",
+        "deezer",
+        "tidal",
+        "zingmp3",
+        "nhaccuatui",
+        "music.163",
+        "netease",
+        "bilibili",
+    ]
+    .iter()
+    .any(|s| hint_low.contains(s));
+    !non_yt
+        && (hint_low.contains("youtube")
+            || title_looks_like_mv(raw_title)
+            || [
+                "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "cốc cốc", "coccoc",
+                "zen", "arc",
+            ]
+            .iter()
+            .any(|b| hint_low.contains(b)))
+}
+
+/// Fetches synced lyrics, walking the sources in the user's order (sources panel):
+/// the first source that returns **word-synced** lyrics wins immediately; a line-only result
+/// is remembered and returned only after every source was tried, so a word-by-word version
+/// from a later source still beats a line-only one from an earlier source.
+#[allow(clippy::too_many_arguments)]
 fn fetch_synced_lyrics(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -3604,7 +3551,8 @@ fn fetch_synced_lyrics(
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
     let clean_title = truncate_chars(&raw_ct, 160);
     let clean_artist = truncate_chars(&raw_ca, 120);
-    let clean_album_early = truncate_chars(&clean_album_query(raw_album), 120);
+    let clean_album = truncate_chars(&clean_album_query(raw_album), 120);
+    let song_dur_opt = (duration_secs >= 15.0).then_some(duration_secs);
 
     if cancelled() {
         return FetchOutcome {
@@ -3614,30 +3562,74 @@ fn fetch_synced_lyrics(
         };
     }
 
-    // 0. Sources the user dragged above LRCLIB in the sources panel are tried first, in their
-    //    order. The default order starts with Unison, so a YouTube track with a known videoId
-    //    checks Unison's videoId-keyed community lyrics first (exact timestamps for that cut).
     let order = effective_source_order(source_order);
+    let looks_yt = source_looks_youtube(source_hint, raw_title, video_id);
+    let mut best_line_only: Option<Vec<LyricLine>> = None;
+    // The song is already playing: never keep the user waiting on more sources forever.
+    let started = std::time::Instant::now();
+
     for src in order.iter().map(String::as_str) {
         if cancelled() {
             break;
         }
-        if src == SOURCE_LRCLIB {
-            break; // everything from here on runs the normal pipeline (LRCLIB first)
+        // Once the time budget is spent, stop trying more sources — whatever was found so far
+        // (line-only included) is returned instead.
+        if best_line_only.is_some()
+            && started.elapsed().as_secs_f64() >= LYRICS_FETCH_BUDGET_SECS
+        {
+            break;
         }
-        let mut lines = match src {
-            SOURCE_YOULYPLUS => {
-                fetch_youlyplus_lyrics(http, &clean_title, &clean_artist, &clean_album_early, duration_secs)
+        let lines: Vec<LyricLine> = match src {
+            SOURCE_UNISON => {
+                // Community word-synced lyrics, keyed by YouTube video id. Only a YouTube-ish
+                // source pays for the (slow) video-id search.
+                let vid = video_id
+                    .filter(|v| is_valid_yt_video_id(v))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if looks_yt && !cancelled() {
+                            resolve_youtube_video_id(
+                                http,
+                                raw_title,
+                                &clean_title,
+                                &clean_artist,
+                                duration_secs,
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                match vid {
+                    Some(vid) => {
+                        let (mut u_lines, exact_vid, _clean) = fetch_unison_by_video_id(
+                            http,
+                            &vid,
+                            &clean_title,
+                            &clean_artist,
+                            duration_secs,
+                        );
+                        if !u_lines.is_empty() && !exact_vid && !cancelled() {
+                            maybe_align_mv_lyrics(
+                                http,
+                                &mut u_lines,
+                                None,
+                                raw_title,
+                                &clean_title,
+                                &clean_artist,
+                                duration_secs,
+                                source_hint,
+                                Some(&vid),
+                            );
+                        }
+                        u_lines
+                    }
+                    None => Vec::new(),
+                }
             }
-            SOURCE_BETTERLYRICS => {
-                fetch_betterlyrics_lyrics(http, &clean_title, &clean_artist, &clean_album_early, duration_secs)
+            SOURCE_LRCLIB => {
+                fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled)
+                    .lines
             }
-            SOURCE_UNISON => video_id
-                .filter(|v| is_valid_yt_video_id(v))
-                .map(|vid| {
-                    fetch_unison_by_video_id(http, vid, &clean_title, &clean_artist, duration_secs).0
-                })
-                .unwrap_or_default(),
             SOURCE_NETEASE => {
                 if clean_artist.is_empty() || duration_secs < 15.0 {
                     Vec::new()
@@ -3645,11 +3637,36 @@ fn fetch_synced_lyrics(
                     fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs).0
                 }
             }
+            SOURCE_YOULYPLUS => {
+                fetch_youlyplus_lyrics(http, &clean_title, &clean_artist, &clean_album, duration_secs)
+            }
+            SOURCE_BETTERLYRICS => fetch_betterlyrics_lyrics(
+                http,
+                &clean_title,
+                &clean_artist,
+                &clean_album,
+                duration_secs,
+            ),
             _ => Vec::new(),
         };
-        if !lines.is_empty() {
-            let exact_vid = video_id.is_some_and(is_valid_yt_video_id);
-            if src == SOURCE_UNISON && !exact_vid && !cancelled() {
+        if lines.is_empty() {
+            continue;
+        }
+        if has_real_word_timing(&lines) {
+            return FetchOutcome {
+                lines,
+                duration_secs: song_dur_opt,
+                clean: true,
+            };
+        }
+        if best_line_only.is_none() {
+            best_line_only = Some(lines);
+        }
+    }
+
+    match best_line_only {
+        Some(mut lines) => {
+            if !cancelled() {
                 maybe_align_mv_lyrics(
                     http,
                     &mut lines,
@@ -3662,93 +3679,18 @@ fn fetch_synced_lyrics(
                     video_id,
                 );
             }
-            return FetchOutcome {
+            FetchOutcome {
                 lines,
-                duration_secs: (duration_secs >= 15.0).then_some(duration_secs),
+                duration_secs: song_dur_opt,
                 clean: true,
-            };
+            }
         }
-    }
-
-    if cancelled() {
-        return FetchOutcome {
+        None => FetchOutcome {
             lines: Vec::new(),
             duration_secs: None,
             clean: false,
-        };
+        },
     }
-
-    let mut outcome =
-        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled);
-    if outcome.lines.is_empty() && !cancelled() && video_id.is_none() {
-        let hint_low = source_hint.to_ascii_lowercase();
-        let non_yt = [
-            "spotify",
-            "soundcloud",
-            "apple music",
-            "music.apple",
-            "deezer",
-            "tidal",
-            "zingmp3",
-            "nhaccuatui",
-            "music.163",
-            "netease",
-            "bilibili",
-        ]
-        .iter()
-        .any(|s| hint_low.contains(s));
-        let looks_yt = !non_yt
-            && (hint_low.contains("youtube")
-                || title_looks_like_mv(raw_title)
-                || [
-                    "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "cốc cốc", "coccoc",
-                    "zen", "arc",
-                ]
-                .iter()
-                .any(|b| hint_low.contains(b)));
-        if looks_yt {
-            if let Some(vid) =
-                resolve_youtube_video_id(http, raw_title, &clean_title, &clean_artist, duration_secs)
-            {
-                let (mut u_lines, exact_vid, _u_clean) =
-                    fetch_unison_by_video_id(http, &vid, &clean_title, &clean_artist, duration_secs);
-                if !u_lines.is_empty() {
-                    if !exact_vid && !cancelled() {
-                        maybe_align_mv_lyrics(
-                            http,
-                            &mut u_lines,
-                            None,
-                            raw_title,
-                            &clean_title,
-                            &clean_artist,
-                            duration_secs,
-                            source_hint,
-                            Some(&vid),
-                        );
-                    }
-                    return FetchOutcome {
-                        lines: u_lines,
-                        duration_secs: (duration_secs >= 15.0).then_some(duration_secs),
-                        clean: true,
-                    };
-                }
-            }
-        }
-    }
-    if !outcome.lines.is_empty() && !cancelled() {
-        maybe_align_mv_lyrics(
-            http,
-            &mut outcome.lines,
-            outcome.duration_secs,
-            raw_title,
-            &clean_title,
-            &clean_artist,
-            duration_secs,
-            source_hint,
-            video_id,
-        );
-    }
-    outcome
 }
 
 fn fetch_synced_lyrics_raw(
@@ -4051,19 +3993,6 @@ fn fetch_synced_lyrics_raw(
 
     if cancelled() {
         return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
-    }
-
-    // 7. NetEase Cloud Music fallback (C-pop, J-pop, K-pop, V-pop, anime OSTs).
-    if duration_secs >= 15.0 && !clean_artist.is_empty() {
-        let (lines, ok) = fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
-        all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: Some(duration_secs),
-                clean: true,
-            };
-        }
     }
 
     if let Some((lines, dur)) = loose_fallback {
@@ -4501,67 +4430,16 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                             continue;
                         }
 
-                        let primary_has_words = has_real_word_timing(&outcome.lines);
-                        let primary_lines = outcome.lines;
                         notify_ui(TrackLyrics {
-                            track_key: track_key.clone(),
-                            status: if primary_lines.is_empty() {
+                            track_key,
+                            status: if outcome.lines.is_empty() {
                                 LyricStatus::NotFound
                             } else {
                                 LyricStatus::Ready
                             },
-                            lines: primary_lines.clone(),
+                            lines: outcome.lines,
                             duration_secs: outcome.duration_secs,
                         });
-
-                        // Word-by-word upgrade: the primary source was line-only (LRCLIB), so
-                        // try word-synced sources (Unison TTML, NetEase yrc) and swap the
-                        // lyrics in when a real word-timed version exists.
-                        if !primary_has_words && primary_lines.len() > 2 && duration_secs >= 15.0 {
-                            let mut upgrade_cancelled = false;
-                            let upgraded = {
-                                let mut check_cancel = || {
-                                    if let Ok(newer) = rx.try_recv() {
-                                        pending = Some(newer);
-                                        upgrade_cancelled = true;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                fetch_word_synced_lyrics(
-                                    &mut http,
-                                    &title,
-                                    &artist,
-                                    duration_secs,
-                                    video_id.as_deref(),
-                                    &source_order,
-                                    &mut check_cancel,
-                                )
-                            };
-                            if !upgrade_cancelled {
-                                if let Some(lines) = upgraded {
-                                    if outcome.clean && duration_secs >= 15.0 {
-                                        disk_cache.store(
-                                            &cache_key,
-                                            &lines,
-                                            Some(duration_secs),
-                                            unix_secs(),
-                                        );
-                                    }
-                                    if let Some(entry) = cache.get_mut(&cache_key) {
-                                        entry.0 = lines.clone();
-                                        entry.1 = Some(duration_secs);
-                                    }
-                                    notify_ui(TrackLyrics {
-                                        track_key,
-                                        status: LyricStatus::Ready,
-                                        lines,
-                                        duration_secs: Some(duration_secs),
-                                    });
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -4905,6 +4783,20 @@ mod tests {
         let ttml = r#"<tt><body><p begin="1.0" end="3.0"><span begin="1.0" end="1.6">Hello</span><span begin="1.6" end="3.0"> world</span></p></body></tt>"#;
         let lines = parse_ttml_lines(&betterlyrics_ttml(ttml), Some(30.0));
         assert!(has_real_word_timing(&lines));
+    }
+
+    #[test]
+    fn youtube_like_sources_only_pay_for_a_video_id_search() {
+        // Spotify / Apple Music never trigger the (slow) YouTube video id search.
+        assert!(!source_looks_youtube("Spotify", "Song", None));
+        assert!(!source_looks_youtube("Apple Music", "Song", None));
+        assert!(!source_looks_youtube("Deezer", "Song", None));
+        // A known video id is always used.
+        assert!(source_looks_youtube("Spotify", "Song", Some("dQw4w9WgXcQ")));
+        // YouTube / browser sources do search for one.
+        assert!(source_looks_youtube("YouTube Music", "Song", None));
+        assert!(source_looks_youtube("Chrome", "Song", None));
+        assert!(source_looks_youtube("Chrome", "Song (Official Video)", None));
     }
 
     #[test]
