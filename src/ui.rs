@@ -17211,21 +17211,6 @@ fn karaoke_wobble_env(t: f32) -> (f32, f32, f32) {
     (sx, tx_em, glow)
 }
 
-/// Damped-spring step response 0 → 1 with zero initial velocity (rises with a small
-/// overshoot and settles at 1). `zeta` = damping ratio, `hz` = natural frequency.
-fn karaoke_spring_step(t: f32, zeta: f32, hz: f32) -> f32 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    let w = hz * std::f32::consts::TAU;
-    if zeta >= 1.0 {
-        return 1.0 - (-w * t).exp() * (1.0 + w * t);
-    }
-    let wd = w * (1.0 - zeta * zeta).sqrt();
-    let e = (-zeta * w * t).exp();
-    1.0 - e * ((wd * t).cos() + (zeta * w / wd) * (wd * t).sin())
-}
-
 /// Apple Music "rise" from the blyrics-am-theme: a word rests 3px lower and rises to its
 /// baseline as it is sung (`translateY(3px)` → `translateY(0)`), and its glow fades out over
 /// 1.3× the word's duration (`--blyrics-highlight-glow-duration-ratio: 1.3`).
