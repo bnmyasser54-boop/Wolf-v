@@ -1287,14 +1287,16 @@ impl UiState {
         }
     }
 
-    /// Spring stiffness of the "Lift" word animation at the chosen speed. Higher = the word
-    /// grows/glows faster once it starts being sung. The spring is critically damped, so
-    /// every value settles without overshoot or oscillation.
+    /// Spring stiffness of the "Lift" word animation at the chosen speed. Deliberately
+    /// soft: the spring acts as a low-pass filter over the word changes, so in fast
+    /// lyrics the successive hand-overs merge into one slow, gentle swell that glides
+    /// across the line instead of every word bobbing up and down in turn. The spring
+    /// is critically damped, so every value settles without overshoot or oscillation.
     fn karaoke_lift_stiffness(&self) -> f32 {
         match self.config.lyrics_karaoke_speed.as_str() {
-            "fast" => 260.0,
-            "slow" => 80.0,
-            _ => 150.0,
+            "fast" => 90.0,
+            "slow" => 22.0,
+            _ => 45.0,
         }
     }
 
@@ -1425,6 +1427,8 @@ impl UiState {
                 p0,
                 p1,
                 scale: 1.0 + (KARAOKE_LIFT_PEAK_SCALE - 1.0) * amount,
+                scale_y: 1.0
+                    + (KARAOKE_LIFT_PEAK_SCALE - 1.0) * KARAOKE_LIFT_VERTICAL_FACTOR * amount,
                 glow: amount,
             });
         }
@@ -17031,16 +17035,24 @@ pub struct KaraokeWordFx<'a> {
     pub occurrence: usize,
     pub p0: f32,
     pub p1: f32,
-    /// Scale: rests at 1.0, peaks at `KARAOKE_LIFT_PEAK_SCALE` while sung, back to 1.0.
+    /// Horizontal scale: rests at 1.0, peaks at `KARAOKE_LIFT_PEAK_SCALE` while sung.
     pub scale: f32,
+    /// Vertical scale: only `KARAOKE_LIFT_VERTICAL_FACTOR` of the horizontal swell, so
+    /// the word widens and glows without bobbing up and down.
+    pub scale_y: f32,
     /// Glow amount 0..1 — the same spring amount as the scale, so both always move together.
     pub glow: f32,
 }
 
-/// Peak scale of a fully lifted word. Kept small on purpose: the emphasis must read as a
-/// gentle swell from the baseline, never as a jump — a larger scale on small pill text
-/// magnifies every rasterization step into visible shaking.
+/// Peak horizontal scale of a fully lifted word. Kept small on purpose: the emphasis must
+/// read as a gentle swell, never as a jump — a larger scale on small pill text magnifies
+/// every rasterization step into visible shaking.
 const KARAOKE_LIFT_PEAK_SCALE: f32 = 1.03;
+
+/// Fraction of the horizontal swell that is applied vertically. Vertical motion is what
+/// reads as "shaking" on small text, so the word mostly widens (and glows) in place and
+/// only grows upward by this small fraction.
+const KARAOKE_LIFT_VERTICAL_FACTOR: f32 = 0.3;
 
 /// Finds the `occurrence`-th copy of `word` inside `line`, as a byte range.
 fn find_word_span(line: &str, word: &str, occurrence: usize) -> Option<(usize, usize)> {
@@ -17252,7 +17264,7 @@ fn draw_wrapped_block_karaoke(
                     if f.glow > 0.02 {
                         let bloom =
                             Rgba::new(color.r, color.g, color.b, color.a * 0.35 * f.glow);
-                        r.draw_text_hgradient_scaled(
+                        r.draw_text_hgradient_scaled_xy(
                             word,
                             wx,
                             text_y,
@@ -17265,14 +17277,15 @@ fn draw_wrapped_block_karaoke(
                             TextAlign::Left,
                             lit_scaled,
                             fade_scaled,
-                            // Same scale as the word itself: a differently scaled bloom
+                            // Same scales as the word itself: a differently scaled bloom
                             // layer shimmers against the word edges as it grows.
                             f.scale,
+                            f.scale_y,
                             pivot_x,
                             pivot_y,
                         );
                     }
-                    r.draw_text_hgradient_scaled(
+                    r.draw_text_hgradient_scaled_xy(
                         word,
                         wx,
                         text_y,
@@ -17286,6 +17299,7 @@ fn draw_wrapped_block_karaoke(
                         lit_scaled,
                         fade_scaled,
                         f.scale,
+                        f.scale_y,
                         pivot_x,
                         pivot_y,
                     );
@@ -18573,6 +18587,10 @@ mod tests {
         let fx = ui.karaoke_lift_fxs();
         assert_eq!(fx.len(), 1);
         assert!((fx[0].scale - KARAOKE_LIFT_PEAK_SCALE).abs() < 0.001);
+        // Vertical swell is only KARAOKE_LIFT_VERTICAL_FACTOR of the horizontal one —
+        // the word widens in place instead of bobbing up and down.
+        let peak_y = 1.0 + (KARAOKE_LIFT_PEAK_SCALE - 1.0) * KARAOKE_LIFT_VERTICAL_FACTOR;
+        assert!((fx[0].scale_y - peak_y).abs() < 0.001, "scale_y = {}", fx[0].scale_y);
         assert!(fx[0].glow > 0.99);
 
         // Transfer to "world": Hello decays smoothly back to rest (never below 0) and is
@@ -18632,11 +18650,12 @@ mod tests {
             ui.advance_karaoke_lift(dt);
             for (wi, prev) in prev_amt.iter_mut().enumerate() {
                 let amt = lift_amount(&ui, wi);
-                // No per-frame jump: the critically damped spring's fastest possible
-                // move in one 60fps frame is ~0.075 of full lift. Anything bigger
-                // would be a discontinuity — the shake this design eliminates.
+                // No per-frame jump: at the normal (soft) stiffness the critically
+                // damped spring's fastest possible move in one 60fps frame is ~0.04
+                // of full lift. Anything bigger would be a discontinuity — the fast
+                // up/down vibration this design eliminates.
                 assert!(
-                    (amt - *prev).abs() < 0.09,
+                    (amt - *prev).abs() < 0.06,
                     "word {wi} jumped {prev} -> {amt} in one frame"
                 );
                 assert!((0.0..=1.0).contains(&amt), "amount in range: {amt}");
@@ -18648,6 +18667,9 @@ mod tests {
             }
             for f in ui.karaoke_lift_fxs() {
                 assert!(f.scale >= 1.0 && f.scale <= KARAOKE_LIFT_PEAK_SCALE);
+                let peak_y = 1.0 + (KARAOKE_LIFT_PEAK_SCALE - 1.0) * KARAOKE_LIFT_VERTICAL_FACTOR;
+                assert!(f.scale_y >= 1.0 && f.scale_y <= peak_y);
+                assert!(f.scale_y <= f.scale, "vertical swell never exceeds horizontal");
                 assert!((0.0..=1.0).contains(&f.glow));
             }
         }
@@ -18669,13 +18691,13 @@ mod tests {
     #[test]
     fn karaoke_speed_setting_changes_the_lift_stiffness() {
         let mut ui = make_test_ui(AppConfig::default());
-        assert!((ui.karaoke_lift_stiffness() - 150.0).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 45.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("fast"));
-        assert!((ui.karaoke_lift_stiffness() - 260.0).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 90.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("slow"));
-        assert!((ui.karaoke_lift_stiffness() - 80.0).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 22.0).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("normal"));
-        assert!((ui.karaoke_lift_stiffness() - 150.0).abs() < 0.001);
+        assert!((ui.karaoke_lift_stiffness() - 45.0).abs() < 0.001);
     }
 
     #[test]
