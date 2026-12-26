@@ -6428,8 +6428,20 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 "karaoke" => {
                     if !self.lyric_cache_cur.lines.is_empty() {
-                        // Dim base layer for unsung portion
-                        draw_wrapped_block(
+                        let word_fx = self.karaoke_word_fxs();
+                        // Dim base layer for the unsung portion — it leaves out the word the
+                        // overlay animates (that word is drawn once, scaled, by the overlay).
+                        let skips = karaoke_word_skips(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            tw,
+                            family,
+                            600,
+                            lyr_align,
+                            &word_fx,
+                        );
+                        draw_wrapped_block_skipping(
                             r,
                             &self.lyric_cache_cur,
                             tx,
@@ -6441,17 +6453,17 @@ WidgetAction::SelectSearchTab(tab) => {
                             Rgba::new(1.0, 1.0, 1.0, 0.36),
                             lyr_align,
                             crisp,
+                            &skips,
                         );
                         // Bright accent-tinted highlight swept SEQUENTIALLY line-by-line (line 1 -> line 2 -> ...)
                         let kp = self.karaoke_progress();
-                        if kp > 0.002 {
+                        if kp > 0.002 || !word_fx.is_empty() {
                             let glow_col = Rgba::new(
                                 (0.78 + accent.r * 0.22).min(1.0),
                                 (0.78 + accent.g * 0.22).min(1.0),
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            let word_fx = self.karaoke_word_fxs();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -6466,6 +6478,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 crisp,
                                 kp,
                                 &word_fx,
+                                Rgba::new(1.0, 1.0, 1.0, 0.36),
                             );
                         }
                     }
@@ -9865,7 +9878,22 @@ WidgetAction::SelectSearchTab(tab) => {
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, a)
                     };
-                    draw_wrapped_block(
+                    let word_fx = if karaoke_on {
+                        self.karaoke_word_fxs()
+                    } else {
+                        Vec::new()
+                    };
+                    let skips = karaoke_word_skips(
+                        r,
+                        &self.exp_lyr_cur,
+                        tx,
+                        tw,
+                        family,
+                        700,
+                        lyr_align,
+                        &word_fx,
+                    );
+                    draw_wrapped_block_skipping(
                         r,
                         &self.exp_lyr_cur,
                         tx,
@@ -9877,18 +9905,18 @@ WidgetAction::SelectSearchTab(tab) => {
                         base_col,
                         lyr_align,
                         crisp,
+                        &skips,
                     );
                     // Word-by-word karaoke sweep on the active line.
                     if karaoke_on {
                         let kp = self.karaoke_progress();
-                        if kp > 0.002 {
+                        if kp > 0.002 || !word_fx.is_empty() {
                             let glow_col = Rgba::new(
                                 (0.78 + accent.r * 0.22).min(1.0),
                                 (0.78 + accent.g * 0.22).min(1.0),
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
-                            let word_fx = self.karaoke_word_fxs();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -9903,6 +9931,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 crisp,
                                 kp,
                                 &word_fx,
+                                base_col,
                             );
                         }
                     }
@@ -16989,6 +17018,135 @@ fn draw_wrapped_block(
     }
 }
 
+/// Absolute x-ranges (per wrapped line) of the words the karaoke overlay animates. The dim
+/// base layer skips them so the word is drawn exactly once — no second, static copy.
+#[allow(clippy::too_many_arguments)]
+fn karaoke_word_skips(
+    r: &mut NativeRenderer,
+    block: &WrappedBlock,
+    x: f32,
+    w: f32,
+    family: &str,
+    weight: u16,
+    align: TextAlign,
+    fx: &[KaraokeWordFx],
+) -> Vec<(usize, f32, f32)> {
+    let sz = block.fit_sz;
+    let mut out: Vec<(usize, f32, f32)> = Vec::new();
+    for f in fx {
+        if f.text.is_empty() {
+            continue;
+        }
+        let (li, _, _) = karaoke_progress_point(block, w, f.p0);
+        let (li2, _, _) = karaoke_progress_point(block, w, f.p1);
+        if li != li2 {
+            continue;
+        }
+        let Some(line) = block.lines.get(li) else {
+            continue;
+        };
+        let count_in_line = line.matches(f.text).count().max(1);
+        let occ = f.occurrence.min(count_in_line - 1);
+        let Some((cs, ce)) = find_word_span(line, f.text, occ) else {
+            continue;
+        };
+        let lw = block.widths[li].min(w).max(1.0);
+        let line_left = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + (w - lw).max(0.0),
+            TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
+        };
+        let wx = line_left + r.measure_text_width(&line[..cs], family, sz, weight);
+        let ww = r.measure_text_width(&line[cs..ce], family, sz, weight).max(1.0);
+        out.push((li, wx - 1.0, wx + ww + 1.0));
+    }
+    out
+}
+
+/// Same as `draw_wrapped_block`, but leaves out the given x-ranges (per wrapped line). The
+/// karaoke overlay draws the word it animates itself, so the dim base layer must skip that
+/// word — otherwise the same word shows twice: one copy moving, one copy standing still.
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_block_skipping(
+    r: &mut NativeRenderer,
+    block: &WrappedBlock,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    family: &str,
+    weight: u16,
+    color: Rgba,
+    align: TextAlign,
+    crisp: bool,
+    skips: &[(usize, f32, f32)],
+) {
+    let count = block.lines.len();
+    if count == 0 || w <= 2.0 || color.a <= 0.01 {
+        return;
+    }
+    if skips.is_empty() {
+        draw_wrapped_block(r, block, x, y, w, h, family, weight, color, align, crisp);
+        return;
+    }
+    let sz = block.fit_sz;
+    let line_h = if count == 1 {
+        h
+    } else {
+        (sz * 1.26).max(13.5)
+    };
+    let top = if count == 1 {
+        y
+    } else {
+        y + (h - line_h * count as f32) * 0.5
+    };
+    for (i, (line, &raw_lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
+        let lw = raw_lw.min(w).max(1.0);
+        let dy = if count == 1 {
+            y
+        } else {
+            top + line_h * i as f32 - 2.0
+        };
+        let dh = if count == 1 { h } else { line_h + 4.0 };
+        let box_w = w.max(raw_lw + 16.0);
+        let draw_x = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + w - box_w,
+            TextAlign::Center => x - (box_w - w) * 0.5,
+        };
+        let line_left = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + (w - lw).max(0.0),
+            TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
+        };
+        let mut gaps: Vec<(f32, f32)> = skips
+            .iter()
+            .filter(|(li, _, _)| *li == i)
+            .map(|(_, a, b)| (*a, *b))
+            .collect();
+        if gaps.is_empty() {
+            r.draw_text(line, draw_x, dy, box_w, dh, family, sz, weight, color, align, crisp);
+            continue;
+        }
+        gaps.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cursor = line_left;
+        for (a, b) in gaps {
+            if a > cursor + 0.5 {
+                r.push_rect_clip(cursor, dy, a - cursor, dh);
+                r.draw_text(line, draw_x, dy, box_w, dh, family, sz, weight, color, align, crisp);
+                r.pop_rect_clip();
+            }
+            cursor = cursor.max(b);
+        }
+        let right = line_left + lw;
+        if cursor < right - 0.5 {
+            r.push_rect_clip(cursor, dy, (right - cursor) + 2.0, dh);
+            r.draw_text(line, draw_x, dy, box_w, dh, family, sz, weight, color, align, crisp);
+            r.pop_rect_clip();
+        }
+    }
+}
+
 /// The word being sung right now, for the "Wobble" karaoke style: its text, which occurrence
 /// of it inside the line, its weight range, and the envelope values.
 pub struct KaraokeWordFx<'a> {
@@ -17160,6 +17318,7 @@ fn draw_wrapped_block_karaoke(
     crisp: bool,
     progress: f32,
     fx: &[KaraokeWordFx],
+    base_color: Rgba,
 ) {
     let count = block.lines.len();
     if count == 0 || w <= 2.0 || color.a <= 0.01 {
@@ -17283,6 +17442,30 @@ fn draw_wrapped_block_karaoke(
                         lit_x, fade,
                     );
                     r.pop_rect_clip();
+                }
+                {
+                    let pivot_x = wx + word_w * 0.5;
+                    let pivot_y = text_y + text_h * 0.5;
+                    let tx = f.tx_em * sz;
+                    // The dim base layer skipped this word, so draw its unsung copy here with
+                    // the same transform — one word, one position, nothing doubled.
+                    r.draw_text_xf(
+                        word,
+                        wx,
+                        text_y,
+                        word_w + 24.0,
+                        text_h,
+                        family,
+                        sz,
+                        weight,
+                        base_color,
+                        TextAlign::Left,
+                        f.sx.max(0.01),
+                        f.sy.max(0.01),
+                        tx,
+                        pivot_x,
+                        pivot_y,
+                    );
                 }
                 if wx < lit_x {
                     let pivot_x = wx + word_w * 0.5;

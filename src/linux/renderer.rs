@@ -2033,6 +2033,29 @@ impl NativeRenderer {
         self.pop_rect_clip();
     }
 
+    /// Fallback for the Windows transformed solid text draw: ignores the transform.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_xf(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        _sx: f32,
+        _sy: f32,
+        _tx: f32,
+        _pivot_x: f32,
+        _pivot_y: f32,
+    ) {
+        self.draw_text(text, x, y, w, h, family, size, weight, color, align, false);
+    }
+
     /// Fallback for the Windows horizontal-transform gradient text draw: ignores the transform.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_hgradient_xf(

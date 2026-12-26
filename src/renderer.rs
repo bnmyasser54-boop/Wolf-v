@@ -2412,6 +2412,54 @@ impl NativeRenderer {
         }
     }
 
+    /// Solid text drawn through the same transform as `draw_text_hgradient_xf` (used for the
+    /// dim copy of the word the karaoke overlay animates).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_xf(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        sx: f32,
+        sy: f32,
+        tx: f32,
+        pivot_x: f32,
+        pivot_y: f32,
+    ) {
+        if (sx - 1.0).abs() < 0.002 && (sy - 1.0).abs() < 0.002 && tx.abs() < 0.02 {
+            self.draw_text(text, x, y, w, h, family, size, weight, color, align, false);
+            return;
+        }
+        let mut old = Matrix3x2::default();
+        unsafe {
+            self.dc.GetTransform(&mut old);
+        }
+        let e = pivot_x * (1.0 - sx) + tx;
+        let f = pivot_y * (1.0 - sy);
+        let m = Matrix3x2 {
+            M11: sx * old.M11,
+            M12: sx * old.M12,
+            M21: sy * old.M21,
+            M22: sy * old.M22,
+            M31: e * old.M11 + f * old.M21 + old.M31,
+            M32: e * old.M12 + f * old.M22 + old.M32,
+        };
+        unsafe {
+            self.dc.SetTransform(&m);
+        }
+        self.draw_text(text, x, y, w, h, family, size, weight, color, align, false);
+        unsafe {
+            self.dc.SetTransform(&old);
+        }
+    }
+
     /// Same as `draw_text_hgradient`, drawn through a horizontal-only transform: scale `sx`
     /// about `pivot_x` plus a `tx` nudge — the karaoke "Wobble" (better-lyrics' word wobble:
     /// translateX(0.05em) scaleX(1.025)). Scaling with a matrix keeps the glyph layout cached
