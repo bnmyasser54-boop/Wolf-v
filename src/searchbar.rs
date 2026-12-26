@@ -89,7 +89,68 @@ fn split_keyword(query: &str) -> (&str, &str) {
     }
 }
 
-/// The shortcut whose keyword is the first word of `query` (case-insensitive), plus the rest.
+/// One Arabic (101) keyboard key → the US-QWERTY key in the same physical position.
+fn layout_char(c: char) -> char {
+    match c {
+        'ض' => 'q', 'ص' => 'w', 'ث' => 'e', 'ق' => 'r', 'ف' => 't', 'غ' => 'y',
+        'ع' => 'u', 'ه' => 'i', 'خ' => 'o', 'ح' => 'p', 'ج' => '[', 'د' => ']',
+        'ش' => 'a', 'س' => 's', 'ي' => 'd', 'ب' => 'f', 'ل' => 'g', 'ا' => 'h',
+        'ت' => 'j', 'ن' => 'k', 'م' => 'l', 'ك' => ';', 'ط' => '\'',
+        'ئ' => 'z', 'ء' => 'x', 'ؤ' => 'c', 'ر' => 'v', 'ى' => 'n', 'ة' => 'm',
+        'و' => ',', 'ز' => '.', 'ظ' => '/', 'ذ' => '`',
+        // shifted forms of the same keys
+        'أ' => 'h', 'إ' => 'y', 'آ' => 'm',
+        // Arabic-Indic digits sit on the number row
+        '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4', '٥' => '5',
+        '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9', '٠' => '0',
+        other => other,
+    }
+}
+
+/// Types text as if it were on a US keyboard: Arabic-keyboard letters become the Latin keys
+/// in the same physical position, so a shortcut still matches when typed on an Arabic layout
+/// ("غف" → "yt", "شىهةث" → "anime").
+pub fn layout_to_latin(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        // The b key types the lam-alef ligature.
+        if c == 'ل' && chars.peek() == Some(&'ا') {
+            chars.next();
+            out.push('b');
+            continue;
+        }
+        out.push(layout_char(c));
+    }
+    out
+}
+
+/// True when `typed` is the shortcut keyword `key` — same text (case-insensitive), or the
+/// same physical keys on an Arabic keyboard layout.
+fn key_matches(typed: &str, key: &str) -> bool {
+    let t = typed.trim();
+    let k = key.trim();
+    if t.is_empty() || k.is_empty() {
+        return false;
+    }
+    if t.eq_ignore_ascii_case(k) {
+        return true;
+    }
+    let t_lat = layout_to_latin(t);
+    let k_lat = layout_to_latin(k);
+    !t_lat.is_empty() && t_lat.eq_ignore_ascii_case(&k_lat)
+}
+
+/// Index of the shortcut whose keyword is the first word of `query`.
+pub fn shortcut_index(query: &str, shortcuts: &[SearchShortcut]) -> Option<usize> {
+    let (first, _) = split_keyword(query);
+    if first.is_empty() {
+        return None;
+    }
+    shortcuts.iter().position(|s| key_matches(first, &s.key))
+}
+
+/// The shortcut whose keyword is the first word of `query`, plus the rest of the text.
 pub fn match_shortcut<'a>(
     query: &'a str,
     shortcuts: &'a [SearchShortcut],
@@ -100,7 +161,7 @@ pub fn match_shortcut<'a>(
     }
     shortcuts
         .iter()
-        .find(|s| !s.key.trim().is_empty() && s.key.trim().eq_ignore_ascii_case(first))
+        .find(|s| key_matches(first, &s.key))
         .map(|s| (s, rest))
 }
 
@@ -398,6 +459,40 @@ mod tests {
             resolve_shortcut(&sc, "anything").unwrap().0,
             "https://chat.qwen.ai/plugins"
         );
+    }
+
+    #[test]
+    fn shortcuts_typed_on_an_arabic_keyboard_still_match() {
+        let sc = shortcuts();
+        // "غف" is y-t on the Arabic (101) layout; "شىهةث" is a-n-i-m-e.
+        assert_eq!(layout_to_latin("غف"), "yt");
+        assert_eq!(layout_to_latin("شىهةث"), "anime");
+        let (url, host) = resolve("غف", "google", &sc).unwrap();
+        assert_eq!(url, "https://www.youtube.com");
+        assert_eq!(host, "youtube.com");
+        // The rest of the text is searched as typed (Arabic cats stay Arabic).
+        let (url, _) = resolve("غف قطط", "google", &sc).unwrap();
+        assert_eq!(
+            url,
+            "https://www.youtube.com/results?search_query=%D9%82%D8%B7%D8%B7"
+        );
+        // A Latin keyword typed on the Arabic layout matches too.
+        let anime = vec![SearchShortcut {
+            key: "anime".into(),
+            url: "https://anime.example/search?q={q}".into(),
+        }];
+        assert_eq!(shortcut_index("شىهةث", &anime), Some(0));
+        assert_eq!(shortcut_index("شىهةث ناروتو", &anime), Some(0));
+        assert_eq!(shortcut_index("anime", &anime), Some(0));
+        assert_eq!(shortcut_index("شىه", &anime), None);
+        // The icon preview follows the same rule while typing.
+        assert_eq!(icon_host("غف", "google", &sc), "youtube.com");
+        // Arabic keywords written as keywords still match as typed.
+        let ar = vec![SearchShortcut {
+            key: "يوت".into(),
+            url: "https://www.youtube.com".into(),
+        }];
+        assert_eq!(shortcut_index("يوت", &ar), Some(0));
     }
 
     #[test]

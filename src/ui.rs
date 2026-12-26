@@ -3872,16 +3872,16 @@ WidgetAction::SelectSearchTab(tab) => {
             // Typing "yt" then Space consumes the keyword: the icon is already YouTube and the
             // rest of the text is its search ("Search youtube.com").
             if ch == ' ' && !self.search_bar_select_all && self.search_bar_shortcut.is_none() {
-                let key = self.search_bar_buf.trim();
-                if !key.is_empty() {
-                    if let Some(idx) = self.config.search_shortcuts.iter().position(|s| {
-                        !s.key.trim().is_empty() && s.key.trim().eq_ignore_ascii_case(key)
-                    }) {
-                        self.search_bar_shortcut = Some(idx);
-                        self.search_bar_buf.clear();
-                        self.dirty = true;
-                        return effects;
-                    }
+                // Keyword matching is keyboard-layout aware: "غف" (yt on an Arabic
+                // keyboard) consumes the "yt" shortcut just like typing y-t.
+                if let Some(idx) = crate::searchbar::shortcut_index(
+                    &self.search_bar_buf,
+                    &self.config.search_shortcuts,
+                ) {
+                    self.search_bar_shortcut = Some(idx);
+                    self.search_bar_buf.clear();
+                    self.dirty = true;
+                    return effects;
                 }
             }
             if !ch.is_control() && self.search_bar_buf.chars().count() < 160 {
@@ -17387,6 +17387,35 @@ mod tests {
             e,
             UiEffect::OpenFilePath(u) if u == "https://www.google.com/search?q=cats"
         )));
+    }
+
+    #[test]
+    fn search_bar_matches_shortcuts_typed_on_an_arabic_keyboard() {
+        let mut ui = make_test_ui(AppConfig::default());
+        let _ = ui.open_search_bar();
+        // "غف" is y-t on the Arabic (101) layout → the "yt" shortcut.
+        for ch in "غف".chars() {
+            let _ = ui.on_char(ch);
+        }
+        assert_eq!(ui.search_bar_icon_target(), "youtube.com");
+        let _ = ui.on_char(' ');
+        assert_eq!(ui.search_bar_buf, "");
+        assert_eq!(ui.search_bar_icon_target(), "youtube.com");
+        for ch in "cats".chars() {
+            let _ = ui.on_char(ch);
+        }
+        let fx = ui.on_char('\r');
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::OpenFilePath(u)
+                if u == "https://www.youtube.com/results?search_query=cats"
+        )));
+        // Without the space the keyword is still just text.
+        let _ = ui.open_search_bar();
+        for ch in "غف".chars() {
+            let _ = ui.on_char(ch);
+        }
+        assert_eq!(ui.search_bar_buf, "غف");
     }
 
     #[test]
