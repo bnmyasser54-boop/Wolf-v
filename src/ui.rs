@@ -35,6 +35,7 @@ pub enum StudioTab {
     Engine,
     Glass,
     Island,
+    Search,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -99,6 +100,10 @@ pub enum FieldId {
     MusicSearch,
     WeatherCity,
     SettingsSearch,
+    /// Keyword of search shortcut `n` (Ctrl+Space search bar settings).
+    SearchKey(usize),
+    /// URL template of search shortcut `n`.
+    SearchUrl(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,6 +212,10 @@ pub enum WidgetAction {
     TogglePrayerThemeColor,
     TogglePrayerChime,
     TogglePrayerPanelCountdown,
+    ToggleSearchBar,
+    SetSearchEngine(&'static str),
+    AddSearchShortcut,
+    RemoveSearchShortcut(usize),
     TogglePrayerReminders,
     AddPrayerReminder(u32),
     RemovePrayerReminder(usize),
@@ -519,6 +528,19 @@ pub struct UiState {
     prayer_second_unix: i64,
     /// Instant of the next 1 Hz prayer countdown wake (set by `tick`, read by `next_deadline_us`).
     prayer_tick_at: Option<Instant>,
+
+    // Ctrl+Space search bar (turns the compact pill into a search field)
+    pub search_bar_open: bool,
+    pub search_bar_buf: String,
+    /// Host whose site icon the bar should show (search engine or matched shortcut site).
+    search_bar_icon_host: String,
+    /// Latest icon bytes fetched by the background worker: (host, bytes).
+    search_bar_icon_shared: std::sync::Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>,
+    /// Decoded icon texture for `search_bar_icon_for`.
+    search_bar_icon: Option<DecodedArt>,
+    search_bar_icon_for: String,
+    /// Small host → bytes cache so repeated lookups are instant.
+    search_bar_icon_cache: Vec<(String, Vec<u8>)>,
     pub control_center: crate::control_center::ControlCenterState,
     cc_last_refresh: Option<Instant>,
     cc_brightness_hold_until: Option<Instant>,
@@ -714,6 +736,13 @@ impl UiState {
             prayer_last_check_unix: crate::prayer::now_unix(),
             prayer_second_unix: 0,
             prayer_tick_at: None,
+            search_bar_open: false,
+            search_bar_buf: String::new(),
+            search_bar_icon_host: String::new(),
+            search_bar_icon_shared: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            search_bar_icon: None,
+            search_bar_icon_for: String::new(),
+            search_bar_icon_cache: Vec::new(),
             control_center: crate::control_center::ControlCenterState::default(),
             cc_last_refresh: None,
             cc_brightness_hold_until: None,
@@ -809,6 +838,7 @@ impl UiState {
     pub fn is_edge_tucked(&self) -> bool {
         self.config.auto_hide_edge
             && !self.expand_up
+            && !self.search_bar_open
             && !self.expanded
             && !self.settings_open
             && !self.show_vol_hud()
@@ -1658,6 +1688,14 @@ impl UiState {
                 h.min(CANVAS_H - 20.0),
                 r,
             )
+        } else if self.search_bar_open {
+            // Same compact pill; wide enough for the search text, never taller.
+            let h = self.compact_pill_h(scale).round();
+            let w = self
+                .idle_measured_w
+                .clamp(h, 420.0)
+                .max((300.0 * scale).min(CANVAS_W - 16.0));
+            (w, h, h * 0.5)
         } else if self.is_idle_brand_pill() {
             let h = self.compact_pill_h(scale).round();
             (h, h, h * 0.5)
@@ -1761,6 +1799,7 @@ impl UiState {
             || lyric_animating
             || title_marquee_active
             || self.focused_field.is_some()
+            || self.search_bar_open
     }
 
     /// Wraps Arabic pill text in an RTL embedding so Windows text layout puts the prayer
@@ -2084,7 +2123,7 @@ impl UiState {
         if let Some(open_at) = self.hover_open_at {
             if now >= open_at {
                 self.hover_open_at = None;
-                if self.hovered && !self.expanded {
+                if self.hovered && !self.expanded && !self.search_bar_open {
                     self.volume_hud_until = None;
                     self.expanded = true;
                     self.dirty = true;
@@ -2603,6 +2642,11 @@ impl UiState {
         self.mouse_x = x;
         self.mouse_y = y;
         let mut effects = Vec::new();
+        // Any click closes the Ctrl+Space search bar (and is consumed by it).
+        if self.search_bar_open {
+            let fx = self.close_search_bar();
+            return (fx, false);
+        }
 
         // Commit any open text field if clicking outside it
         let clicked_widget = self
@@ -3238,6 +3282,41 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.prayer_panel_countdown = !self.config.prayer_panel_countdown;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleSearchBar => {
+                    self.config.search_bar_enabled = !self.config.search_bar_enabled;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetSearchEngine(engine) => {
+                    self.config.search_engine = match crate::searchbar::ENGINES
+                        .iter()
+                        .any(|e| e.0 == engine)
+                    {
+                        true => engine.to_string(),
+                        false => "google".to_string(),
+                    };
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::AddSearchShortcut => {
+                    if self.config.search_shortcuts.len() < 12 {
+                        self.config.search_shortcuts.push(crate::config::SearchShortcut {
+                            key: String::new(),
+                            url: String::new(),
+                        });
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::RemoveSearchShortcut(idx) => {
+                    if idx < self.config.search_shortcuts.len() {
+                        self.config.search_shortcuts.remove(idx);
+                        if self.focused_field == Some(FieldId::SearchKey(idx))
+                            || self.focused_field == Some(FieldId::SearchUrl(idx))
+                        {
+                            self.focused_field = None;
+                            effects.push(UiEffect::SetFocusable(false));
+                        }
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
                 WidgetAction::TogglePrayerPillSeconds => {
                     self.config.prayer_pill_seconds = !self.config.prayer_pill_seconds;
                     effects.push(UiEffect::SaveConfig);
@@ -3609,8 +3688,95 @@ WidgetAction::SelectSearchTab(tab) => {
         effects
     }
 
+    /// Opens the Ctrl+Space search bar inside the compact pill (the pill keeps its size).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn open_search_bar(&mut self) -> Vec<UiEffect> {
+        let mut effects = Vec::new();
+        if !self.config.search_bar_enabled || self.search_bar_open {
+            return effects;
+        }
+        self.search_bar_open = true;
+        self.search_bar_buf.clear();
+        self.search_bar_icon = None;
+        self.search_bar_icon_for.clear();
+        self.search_bar_icon_host = crate::searchbar::icon_host(
+            "",
+            &self.config.search_engine,
+            &self.config.search_shortcuts,
+        );
+        self.focused_field = None;
+        self.settings_open = false;
+        self.expanded = false;
+        effects.push(UiEffect::SetFocusable(true));
+        self.dirty = true;
+        effects
+    }
+
+    /// Closes the search bar and hands the keyboard back to the system.
+    pub fn close_search_bar(&mut self) -> Vec<UiEffect> {
+        let mut effects = Vec::new();
+        if !self.search_bar_open {
+            return effects;
+        }
+        self.search_bar_open = false;
+        self.search_bar_buf.clear();
+        effects.push(UiEffect::SetFocusable(false));
+        self.dirty = true;
+        effects
+    }
+
+    /// Ctrl+Space: open the search bar, or close it when it is already open.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn toggle_search_bar(&mut self) -> Vec<UiEffect> {
+        if self.search_bar_open {
+            self.close_search_bar()
+        } else {
+            self.open_search_bar()
+        }
+    }
+
+    /// Enter: opens the resolved URL (shortcut site or search engine) and closes the bar.
+    fn submit_search_bar(&mut self, effects: &mut Vec<UiEffect>) {
+        if let Some((url, host)) = crate::searchbar::resolve(
+            &self.search_bar_buf,
+            &self.config.search_engine,
+            &self.config.search_shortcuts,
+        ) {
+            self.search_bar_icon_host = host;
+            effects.push(UiEffect::OpenFilePath(url));
+        }
+        self.search_bar_open = false;
+        self.search_bar_buf.clear();
+        effects.push(UiEffect::SetFocusable(false));
+        self.dirty = true;
+    }
+
     pub fn on_char(&mut self, ch: char) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        // Ctrl+Space search bar owns the keyboard while it is open.
+        if self.search_bar_open {
+            if ch == '\r' || ch == '\n' {
+                self.submit_search_bar(&mut effects);
+                return effects;
+            }
+            if ch == '\x1b' {
+                return self.close_search_bar();
+            }
+            if ch == '\x08' {
+                self.search_bar_buf.pop();
+                self.dirty = true;
+                return effects;
+            }
+            if ch == '\x16' {
+                effects.push(UiEffect::PasteFocusedField);
+                return effects;
+            }
+            if !ch.is_control() && self.search_bar_buf.chars().count() < 160 {
+                self.search_bar_buf.push(ch);
+                self.dirty = true;
+            }
+            return effects;
+        }
         // Ctrl+F focuses Settings Search when Settings Studio is open
         if ch == '\x06' && self.show_studio() {
             self.focused_field = Some(FieldId::SettingsSearch);
@@ -3680,6 +3846,12 @@ WidgetAction::SelectSearchTab(tab) => {
                 (ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '.' | '\''))
                     && self.edit_buffer.chars().count() < 40
             }
+            FieldId::SearchKey(_) => {
+                ch.is_ascii_alphanumeric() && self.edit_buffer.chars().count() < 12
+            }
+            FieldId::SearchUrl(_) => {
+                !ch.is_control() && !ch.is_whitespace() && self.edit_buffer.chars().count() < 200
+            }
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -3717,6 +3889,16 @@ WidgetAction::SelectSearchTab(tab) => {
 
     #[allow(dead_code)]
     pub fn paste_into_focused_field(&mut self, text: &str) {
+        if self.search_bar_open {
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                if self.search_bar_buf.chars().count() >= 160 {
+                    break;
+                }
+                self.search_bar_buf.push(ch);
+            }
+            self.dirty = true;
+            return;
+        }
         let Some(field) = self.focused_field else {
             return;
         };
@@ -3728,6 +3910,12 @@ WidgetAction::SelectSearchTab(tab) => {
                 FieldId::MusicSearch => !ch.is_control() && self.edit_buffer.chars().count() < 120,
                 FieldId::SettingsSearch => {
                     !ch.is_control() && self.edit_buffer.chars().count() < 64
+                }
+                FieldId::SearchKey(_) => {
+                    ch.is_ascii_alphanumeric() && self.edit_buffer.chars().count() < 12
+                }
+                FieldId::SearchUrl(_) => {
+                    !ch.is_control() && !ch.is_whitespace() && self.edit_buffer.chars().count() < 200
                 }
                 FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                     (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
@@ -3905,6 +4093,18 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::MusicSearch => self.search_query.clone(),
             FieldId::WeatherCity => self.config.weather_city.clone(),
             FieldId::SettingsSearch => self.settings_search_query.clone(),
+            FieldId::SearchKey(i) => self
+                .config
+                .search_shortcuts
+                .get(i)
+                .map(|s| s.key.clone())
+                .unwrap_or_default(),
+            FieldId::SearchUrl(i) => self
+                .config
+                .search_shortcuts
+                .get(i)
+                .map(|s| s.url.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -4059,6 +4259,43 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::WeatherCity => {
                 self.config.weather_city = raw;
                 effects.push(UiEffect::RefreshWeather { force: true });
+            }
+            FieldId::SearchKey(i) => {
+                let key: String = raw
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(12)
+                    .collect();
+                let duplicate = self
+                    .config
+                    .search_shortcuts
+                    .iter()
+                    .enumerate()
+                    .any(|(j, s)| j != i && s.key.eq_ignore_ascii_case(&key));
+                if key.is_empty() || duplicate {
+                    changed = false;
+                } else if let Some(sc) = self.config.search_shortcuts.get_mut(i) {
+                    sc.key = key;
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::SearchUrl(i) => {
+                if raw.is_empty() {
+                    changed = false;
+                } else {
+                    let url = if raw.contains("://") {
+                        raw.clone()
+                    } else {
+                        format!("https://{raw}")
+                    };
+                    if let Some(sc) = self.config.search_shortcuts.get_mut(i) {
+                        sc.url = url;
+                    } else {
+                        changed = false;
+                    }
+                }
             }
             FieldId::SettingsSearch => {
                 self.settings_search_query = raw.clone();
@@ -4311,6 +4548,8 @@ WidgetAction::SelectSearchTab(tab) => {
             self.render_system_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
         } else if self.show_notif_banner() && ch > 54.0 {
             self.render_notif_banner(r, cx, cy, cw, ch, &family, fscale, base_w, crisp);
+        } else if self.search_bar_open && ch > 22.0 {
+            self.render_search_bar(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
         } else {
             self.render_idle_pill(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         }
@@ -4973,6 +5212,136 @@ WidgetAction::SelectSearchTab(tab) => {
         };
 
         self.idle_measured_w = total.clamp(self.compact_pill_h(s).round(), 490.0);
+    }
+
+    /// Draws the Ctrl+Space search bar in place of the compact pill: site/engine icon on the
+    /// left (where the album art sits) and the typed text with a blinking caret.
+    #[allow(clippy::too_many_arguments)]
+    fn render_search_bar(
+        &mut self,
+        r: &mut NativeRenderer,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+    ) {
+        self.sync_search_icon(r);
+        let s = self.config.scale.clamp(0.85, 1.25);
+        let eff_fscale = fscale * s;
+        let mid_y = cy + ch * 0.5;
+        let icon_sz = 22.0 * s;
+        let icon_x = cx + 9.0 * s;
+        let icon_y = mid_y - icon_sz * 0.5;
+
+        if let Some(ref icon) = self.search_bar_icon {
+            r.draw_art_cover(icon, icon_x, icon_y, icon_sz, icon_sz, 7.0 * s);
+        } else {
+            r.fill_rounded_rect(
+                icon_x,
+                icon_y,
+                icon_sz,
+                icon_sz,
+                7.0 * s,
+                Rgba::new(accent.r, accent.g, accent.b, 0.22),
+            );
+            draw_search_icon(r, icon_x + icon_sz * 0.5, mid_y, accent);
+        }
+
+        let text_x = icon_x + icon_sz + 8.0 * s;
+        let text_w = (cx + cw - 10.0 * s - text_x).max(20.0);
+        let tr = i18n::tr(Lang::from_code(&self.config.language));
+        let (text, color) = if self.search_bar_buf.is_empty() {
+            (
+                tr.searchbar_placeholder.to_string(),
+                Rgba::new(1.0, 1.0, 1.0, 0.55),
+            )
+        } else {
+            let blink = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                / 500)
+                .is_multiple_of(2);
+            let caret = if blink { "|" } else { " " };
+            (
+                format!("{}{}", self.search_bar_buf, caret),
+                Rgba::new(1.0, 1.0, 1.0, 0.97),
+            )
+        };
+        r.draw_text(
+            &text,
+            text_x,
+            cy,
+            text_w,
+            ch,
+            family,
+            12.5 * eff_fscale,
+            600,
+            color,
+            TextAlign::Left,
+            crisp,
+        );
+    }
+
+    /// Keeps the left-hand icon in sync with what is typed: the matched shortcut's site icon
+    /// (e.g. YouTube once "yt" is typed) or the search engine's. Fetched off the UI thread,
+    /// decoded on it, and cached per host.
+    fn sync_search_icon(&mut self, r: &mut NativeRenderer) {
+        let host = crate::searchbar::icon_host(
+            &self.search_bar_buf,
+            &self.config.search_engine,
+            &self.config.search_shortcuts,
+        );
+        self.search_bar_icon_host = host.clone();
+        if self.search_bar_icon_for != host {
+            self.search_bar_icon = None;
+            self.search_bar_icon_for = host.clone();
+            if host.is_empty() {
+                return;
+            }
+            if let Some(bytes) = self
+                .search_bar_icon_cache
+                .iter()
+                .find(|(h, _)| *h == host)
+                .map(|(_, b)| b.clone())
+            {
+                self.search_bar_icon = r.decode_art(&bytes);
+                return;
+            }
+            let shared = self.search_bar_icon_shared.clone();
+            let want = host;
+            let _ = std::thread::Builder::new()
+                .name("search-icon".to_string())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    if let Some(bytes) = crate::searchbar::fetch_icon(&want) {
+                        if let Ok(mut g) = shared.lock() {
+                            *g = Some((want, bytes));
+                        }
+                    }
+                });
+            return;
+        }
+        if self.search_bar_icon.is_none() {
+            let got = self
+                .search_bar_icon_shared
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((h, bytes)) = got {
+                if self.search_bar_icon_cache.len() >= 8 {
+                    self.search_bar_icon_cache.clear();
+                }
+                self.search_bar_icon_cache.push((h.clone(), bytes.clone()));
+                if h == self.search_bar_icon_for {
+                    self.search_bar_icon = r.decode_art(&bytes);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10585,8 +10954,9 @@ WidgetAction::SelectSearchTab(tab) => {
             (StudioTab::Engine, tr.tab_engine),
             (StudioTab::Glass, tr.tab_glass),
             (StudioTab::Island, tr.tab_island),
+            (StudioTab::Search, tr.tab_search),
         ];
-        let tab_w = (inner_w - 8.0) / 3.0;
+        let tab_w = (inner_w - 8.0) / 4.0;
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let tr = RectF {
                 x: inner_x + 4.0 + i as f32 * tab_w,
@@ -10787,6 +11157,7 @@ WidgetAction::SelectSearchTab(tab) => {
                         StudioTab::Engine => tr.tab_engine,
                         StudioTab::Glass => tr.tab_glass,
                         StudioTab::Island => tr.tab_island,
+                        StudioTab::Search => tr.tab_search,
                     };
                     let badge_w = 82.0;
                     let badge_r = RectF {
@@ -13043,6 +13414,229 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 y += rrow_h + 6.0;
             }
+
+            StudioTab::Search => {
+                // ---- Ctrl+Space search bar ----
+                let sb_on = self.config.search_bar_enabled;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.searchbar_enable_title,
+                    tr.searchbar_enable_sub,
+                    sb_on,
+                    WidgetAction::ToggleSearchBar,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // Search engine used when the text is not a shortcut keyword.
+                let engine_id = self.config.search_engine.clone();
+                let engine_names: Vec<&str> = crate::searchbar::ENGINES.iter().map(|e| e.1).collect();
+                let engine_pills: Vec<(&str, bool, WidgetAction)> = crate::searchbar::ENGINES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        (
+                            engine_names[i],
+                            engine_id.eq_ignore_ascii_case(e.0),
+                            WidgetAction::SetSearchEngine(e.0),
+                        )
+                    })
+                    .collect();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.searchbar_engine_title,
+                    tr.searchbar_engine_sub,
+                    &engine_pills,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // Shortcut keywords: one card per shortcut with a keyword field and a URL field.
+                y = draw_section_label(
+                    r,
+                    tr.searchbar_shortcuts_title,
+                    inner_x,
+                    y,
+                    row_w,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                r.draw_text(
+                    tr.searchbar_shortcuts_sub,
+                    inner_x + 2.0,
+                    y,
+                    row_w - 4.0,
+                    16.0,
+                    family,
+                    10.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.55),
+                    TextAlign::Left,
+                    crisp,
+                );
+                y += 20.0;
+
+                let key_w = 92.0;
+                let rm_w = 26.0;
+                let url_w = (row_w - key_w - rm_w - 34.0).max(90.0);
+                let count = self.config.search_shortcuts.len();
+                for i in 0..count {
+                    let row_h = 44.0;
+                    if y + row_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            row_h,
+                            12.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.06),
+                        );
+                        let key_rect = RectF {
+                            x: inner_x + 8.0,
+                            y: y + 8.0,
+                            w: key_w,
+                            h: 28.0,
+                        };
+                        self.draw_field_box(
+                            r,
+                            key_rect,
+                            FieldId::SearchKey(i),
+                            "",
+                            view_y,
+                            view_h,
+                            accent,
+                            family,
+                            fscale,
+                            crisp,
+                        );
+                        let url_rect = RectF {
+                            x: key_rect.x + key_w + 6.0,
+                            y: y + 8.0,
+                            w: url_w,
+                            h: 28.0,
+                        };
+                        self.draw_field_box(
+                            r,
+                            url_rect,
+                            FieldId::SearchUrl(i),
+                            "",
+                            view_y,
+                            view_h,
+                            accent,
+                            family,
+                            fscale,
+                            crisp,
+                        );
+                        let rm_rect = RectF {
+                            x: inner_x + row_w - rm_w - 6.0,
+                            y: y + 10.0,
+                            w: rm_w,
+                            h: 24.0,
+                        };
+                        let rm_hov = rm_rect.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            rm_rect.x,
+                            rm_rect.y,
+                            rm_rect.w,
+                            rm_rect.h,
+                            8.0,
+                            Rgba::u8(248, 113, 113, if rm_hov { 0.34 } else { 0.20 }),
+                        );
+                        r.draw_text(
+                            "\u{00D7}",
+                            rm_rect.x,
+                            rm_rect.y,
+                            rm_rect.w,
+                            rm_rect.h,
+                            family,
+                            13.0 * fscale,
+                            700,
+                            Rgba::u8(254, 202, 202, 1.0),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: rm_rect,
+                            action: WidgetAction::RemoveSearchShortcut(i),
+                        });
+                    }
+                    y += row_h + 6.0;
+                }
+
+                // Add-shortcut button.
+                {
+                    let add_h = 38.0;
+                    if y + add_h > view_y && y < view_y + view_h {
+                        let add_rect = RectF {
+                            x: inner_x,
+                            y,
+                            w: row_w,
+                            h: add_h,
+                        };
+                        let hov = add_rect.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            add_h,
+                            12.0,
+                            Rgba::new(accent.r, accent.g, accent.b, if hov { 0.26 } else { 0.16 }),
+                        );
+                        r.draw_text(
+                            &format!("+ {}", tr.searchbar_add_btn),
+                            inner_x,
+                            y,
+                            row_w,
+                            add_h,
+                            family,
+                            11.5 * fscale,
+                            600,
+                            accent,
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: add_rect,
+                            action: WidgetAction::AddSearchShortcut,
+                        });
+                    }
+                    y += add_h + 8.0;
+                }
+
+                // Usage hint: Enter opens, Esc closes, {q} is the typed text.
+                r.draw_text(
+                    &format!("{}  ·  {}", tr.searchbar_hint_line, tr.searchbar_url_hint),
+                    inner_x + 2.0,
+                    y,
+                    row_w - 4.0,
+                    16.0,
+                    family,
+                    10.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.50),
+                    TextAlign::Left,
+                    crisp,
+                );
+                y += 20.0;
+            }
         }
         }
 
@@ -13977,7 +14571,7 @@ WidgetAction::SelectSearchTab(tab) => {
         };
 
         let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
-        let align = if field == FieldId::SpotifyClientId {
+        let align = if matches!(field, FieldId::SpotifyClientId | FieldId::SearchUrl(_)) {
             TextAlign::Left
         } else {
             TextAlign::Right
@@ -16170,6 +16764,31 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         subtitle: |t| t.reset_sub,
         keywords: "reset default restore khoi phuc mac dinh dat lai",
     },
+    // Search tab
+    SettingsCatalogItem {
+        id: "search_bar",
+        tab: StudioTab::Search,
+        scroll_y: 0.0,
+        title: |t| t.searchbar_enable_title,
+        subtitle: |t| t.searchbar_enable_sub,
+        keywords: "search bar ctrl space capsule tim kiem thanh",
+    },
+    SettingsCatalogItem {
+        id: "search_engine",
+        tab: StudioTab::Search,
+        scroll_y: 60.0,
+        title: |t| t.searchbar_engine_title,
+        subtitle: |t| t.searchbar_engine_sub,
+        keywords: "search engine google bing duckduckgo brave yandex cong cu tim kiem",
+    },
+    SettingsCatalogItem {
+        id: "search_shortcuts",
+        tab: StudioTab::Search,
+        scroll_y: 120.0,
+        title: |t| t.searchbar_shortcuts_title,
+        subtitle: |t| t.searchbar_shortcuts_sub,
+        keywords: "search shortcut keyword youtube yt github wiki tu tat",
+    },
 ];
 
 /// Folds Unicode text (including full Vietnamese diacritics and đ/Đ) into lowercase ASCII
@@ -16487,6 +17106,78 @@ mod tests {
         assert!(ui.config.prayer_panel_countdown);
         let _ = click_action(&mut ui, WidgetAction::TogglePrayerPanelCountdown);
         assert!(!ui.config.prayer_panel_countdown);
+    }
+
+    #[test]
+    fn ctrl_space_search_bar_opens_types_and_opens_the_url() {
+        let mut ui = make_test_ui(AppConfig::default());
+        let fx = ui.open_search_bar();
+        assert!(ui.search_bar_open);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SetFocusable(true))));
+        // Typing goes into the bar's buffer (the pill stays collapsed, same size).
+        for ch in "yt cute cat".chars() {
+            let _ = ui.on_char(ch);
+        }
+        assert_eq!(ui.search_bar_buf, "yt cute cat");
+        assert!(!ui.expanded);
+        // Backspace edits it.
+        let _ = ui.on_char('\u{8}');
+        assert_eq!(ui.search_bar_buf, "yt cute ca");
+        // Enter opens the YouTube search URL and closes the bar.
+        let fx = ui.on_char('\r');
+        assert!(!ui.search_bar_open);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::OpenFilePath(u)
+                if u == "https://www.youtube.com/results?search_query=cute%20ca"
+        )));
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SetFocusable(false))));
+    }
+
+    #[test]
+    fn search_bar_escape_closes_and_plain_text_uses_the_engine() {
+        let mut ui = make_test_ui(AppConfig::default());
+        let _ = ui.open_search_bar();
+        for ch in "hello world".chars() {
+            let _ = ui.on_char(ch);
+        }
+        let fx = ui.on_char('\r');
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::OpenFilePath(u) if u == "https://www.google.com/search?q=hello%20world"
+        )));
+        let _ = ui.open_search_bar();
+        let _ = ui.on_char('x');
+        let fx = ui.on_char('\x1b');
+        assert!(!ui.search_bar_open);
+        assert_eq!(ui.search_bar_buf, "");
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SetFocusable(false))));
+        // A click also closes the bar.
+        let _ = ui.open_search_bar();
+        let (fx, _) = ui.on_mouse_down(10.0, 10.0);
+        assert!(!ui.search_bar_open);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SetFocusable(false))));
+    }
+
+    #[test]
+    fn search_bar_settings_actions() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert!(ui.config.search_bar_enabled);
+        let _ = click_action(&mut ui, WidgetAction::ToggleSearchBar);
+        assert!(!ui.config.search_bar_enabled);
+        let _ = click_action(&mut ui, WidgetAction::SetSearchEngine("bing"));
+        assert_eq!(ui.config.search_engine, "bing");
+        let _ = click_action(&mut ui, WidgetAction::SetSearchEngine("nope"));
+        assert_eq!(ui.config.search_engine, "google");
+        let before = ui.config.search_shortcuts.len();
+        let _ = click_action(&mut ui, WidgetAction::AddSearchShortcut);
+        assert_eq!(ui.config.search_shortcuts.len(), before + 1);
+        let _ = click_action(&mut ui, WidgetAction::RemoveSearchShortcut(before));
+        assert_eq!(ui.config.search_shortcuts.len(), before);
+        // Disabled search bar refuses to open.
+        ui.config.search_bar_enabled = false;
+        let _ = ui.open_search_bar();
+        assert!(!ui.search_bar_open);
     }
 
     #[test]

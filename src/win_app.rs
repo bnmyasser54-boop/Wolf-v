@@ -39,8 +39,9 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL,
-    VK_LBUTTON, VK_NUMLOCK, VK_SHIFT,
+    GetAsyncKeyState, GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture,
+    UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, VK_CAPITAL, VK_CONTROL, VK_LBUTTON, VK_NUMLOCK,
+    VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,7 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WM_HOTKEY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -182,6 +184,8 @@ fn extend_dwm_glass_frame(hwnd: HWND) {
     }
 }
 
+/// Global Ctrl+Space hotkey that opens the capsule search bar.
+const HOTKEY_SEARCH_ID: i32 = 1;
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
 const TIMER_TOPMOST_ID: usize = 3;
@@ -1969,6 +1973,15 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(1)
         }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_SEARCH_ID as usize {
+                with_ctx(|ctx| {
+                    let eff = ctx.ui.toggle_search_bar();
+                    apply_effects(ctx, eff);
+                });
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             with_ctx(|ctx| {
                 if wparam.0 == TIMER_CLOCK_ID {
@@ -2404,6 +2417,16 @@ pub fn run() {
             },
         ];
         let _ = RegisterRawInputDevices(&rids, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
+
+    // Global Ctrl+Space hotkey -> opens the capsule search bar (no window growth).
+    unsafe {
+        if RegisterHotKey(hwnd, HOTKEY_SEARCH_ID, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE.0 as u32)
+            .is_err()
+        {
+            // Ctrl+Space may be taken (e.g. by an IME); the feature just stays on the UI only.
+            let _ = UnregisterHotKey(hwnd, HOTKEY_SEARCH_ID);
+        }
     }
 
     // Event-driven foreground & shell-menu hooks (<1ms fullscreen auto-hide & taskbar topmost!)

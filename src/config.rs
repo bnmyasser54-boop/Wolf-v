@@ -14,6 +14,15 @@ pub struct QuickApp {
     pub color: String,
 }
 
+/// A Ctrl+Space search-bar keyword: typing `key` (then optional text) opens `url`.
+/// `{q}` in the URL is replaced by the text typed after the keyword.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchShortcut {
+    pub key: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -127,6 +136,9 @@ pub struct AppConfig {
     pub prayer_panel_countdown: bool, // big live countdown on the Prayer Times page
     pub prayer_reminders_enabled: bool, // capsule alert before each prayer
     pub prayer_reminders: Vec<u32>, // minutes before each prayer to alert; one entry per alert (0 = at prayer time)
+    pub search_bar_enabled: bool,   // Ctrl+Space turns the capsule into a search bar
+    pub search_engine: String,      // "google" | "bing" | "duckduckgo" | "brave" | "yandex"
+    pub search_shortcuts: Vec<SearchShortcut>, // keyword → URL ("yt" → YouTube search)
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -241,6 +253,22 @@ impl Default for AppConfig {
             prayer_panel_countdown: true,
             prayer_reminders_enabled: true,
             prayer_reminders: vec![15, 5],
+            search_bar_enabled: true,
+            search_engine: "google".to_string(),
+            search_shortcuts: vec![
+                SearchShortcut {
+                    key: "yt".to_string(),
+                    url: "https://www.youtube.com/results?search_query={q}".to_string(),
+                },
+                SearchShortcut {
+                    key: "gh".to_string(),
+                    url: "https://github.com/search?q={q}".to_string(),
+                },
+                SearchShortcut {
+                    key: "w".to_string(),
+                    url: "https://en.wikipedia.org/w/index.php?search={q}".to_string(),
+                },
+            ],
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),
