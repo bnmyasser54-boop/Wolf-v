@@ -3164,7 +3164,6 @@ fn fetch_unison_by_video_id(
     (lines, matched_vid, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Second-chance lookup for **word-level** lyrics when the primary source was line-only:
 /// Unison community lyrics (TTML spans) by YouTube video id, then NetEase `yrc`.
 /// Returns `Some(lines)` only when the result really carries word timings.
@@ -3227,6 +3226,7 @@ fn fetch_word_synced_lyrics(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_synced_lyrics(
     http: &mut WinHttpClient,
     raw_title: &str,
