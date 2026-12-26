@@ -2050,8 +2050,10 @@ impl NativeRenderer {
         lit_x: f32,
         fade_w: f32,
         _sx: f32,
+        _sy: f32,
         _tx: f32,
         _pivot_x: f32,
+        _pivot_y: f32,
     ) {
         self.draw_text_hgradient(text, x, y, w, h, family, size, weight, color, align, lit_x, fade_w);
     }

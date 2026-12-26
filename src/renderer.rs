@@ -2432,10 +2432,12 @@ impl NativeRenderer {
         lit_x: f32,
         fade_w: f32,
         sx: f32,
+        sy: f32,
         tx: f32,
         pivot_x: f32,
+        pivot_y: f32,
     ) {
-        if (sx - 1.0).abs() < 0.002 && tx.abs() < 0.02 {
+        if (sx - 1.0).abs() < 0.002 && (sy - 1.0).abs() < 0.002 && tx.abs() < 0.02 {
             self.draw_text_hgradient(
                 text, x, y, w, h, family, size, weight, color, align, lit_x, fade_w,
             );
@@ -2446,13 +2448,14 @@ impl NativeRenderer {
             self.dc.GetTransform(&mut old);
         }
         let e = pivot_x * (1.0 - sx) + tx;
+        let f = pivot_y * (1.0 - sy);
         let m = Matrix3x2 {
             M11: sx * old.M11,
             M12: sx * old.M12,
-            M21: old.M21,
-            M22: old.M22,
-            M31: e * old.M11 + old.M31,
-            M32: e * old.M12 + old.M32,
+            M21: sy * old.M21,
+            M22: sy * old.M22,
+            M31: e * old.M11 + f * old.M21 + old.M31,
+            M32: e * old.M12 + f * old.M22 + old.M32,
         };
         unsafe {
             self.dc.SetTransform(&m);
