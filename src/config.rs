@@ -137,6 +137,7 @@ pub struct AppConfig {
     pub prayer_reminders_enabled: bool, // capsule alert before each prayer
     pub prayer_reminders: Vec<u32>, // minutes before each prayer to alert; one entry per alert (0 = at prayer time)
     pub search_bar_enabled: bool,   // Ctrl+Space turns the capsule into a search bar
+    pub search_bar_compact: bool,   // tiny pill: icon + a field that grows as you type
     pub search_engine: String,      // "google" | "bing" | "duckduckgo" | "brave" | "yandex"
     pub search_shortcuts: Vec<SearchShortcut>, // keyword → URL ("yt" → YouTube search)
     pub enabled_tabs: Vec<String>,
@@ -254,6 +255,7 @@ impl Default for AppConfig {
             prayer_reminders_enabled: true,
             prayer_reminders: vec![15, 5],
             search_bar_enabled: true,
+            search_bar_compact: true,
             search_engine: "google".to_string(),
             search_shortcuts: vec![
                 SearchShortcut {

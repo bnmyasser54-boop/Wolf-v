@@ -232,6 +232,9 @@ pub struct Strings {
     pub searchbar_url_hint: &'static str,
     pub searchbar_placeholder: &'static str,
     pub searchbar_hint_line: &'static str,
+    pub searchbar_compact_title: &'static str,
+    pub searchbar_compact_sub: &'static str,
+    pub searchbar_short_placeholder: &'static str,
     pub prayer_panel_cd_title: &'static str,
     pub prayer_panel_cd_sub: &'static str,
     pub web_browse_title: &'static str,
@@ -517,6 +520,9 @@ const EN: Strings = Strings {
     searchbar_url_hint: "https://…?q={q}",
     searchbar_placeholder: "Search the web or type yt …",
     searchbar_hint_line: "Enter = open · Esc = close",
+    searchbar_compact_title: "Compact Search Bar",
+    searchbar_compact_sub: "Tiny pill: just the icon and a field that grows as you type",
+    searchbar_short_placeholder: "Search…",
     prayer_panel_cd_title: "Prayer Page Countdown",
     prayer_panel_cd_sub: "Big live countdown in the Prayer Times page",
     web_browse_title: "Web Browsing Mode",
@@ -799,6 +805,9 @@ const VI: Strings = Strings {
     searchbar_url_hint: "https://…?q={q}",
     searchbar_placeholder: "Tìm kiếm web hoặc gõ yt …",
     searchbar_hint_line: "Enter = mở · Esc = đóng",
+    searchbar_compact_title: "Thanh tìm kiếm thu gọn",
+    searchbar_compact_sub: "Capsule nhỏ: chỉ biểu tượng và ô nhập rộng dần khi gõ",
+    searchbar_short_placeholder: "Tìm…",
     prayer_panel_cd_title: "Đếm ngược trong trang cầu nguyện",
     prayer_panel_cd_sub: "Đồng hồ đếm ngược lớn trong trang Giờ cầu nguyện",
     web_browse_title: "Chế độ lướt web",
@@ -1137,6 +1146,14 @@ pub fn prayer_hud_ar(name: &str, minutes_before: u32) -> String {
         format!("حان وقت {name}")
     } else {
         format!("{name} بعد {}", arabic_lead(minutes_before))
+    }
+}
+
+/// Placeholder while a shortcut keyword is active: "Search youtube.com".
+pub fn searchbar_site_placeholder(lang: Lang, site: &str) -> String {
+    match lang {
+        Lang::Vi => format!("Tìm trên {site}"),
+        _ => format!("Search {site}"),
     }
 }
 

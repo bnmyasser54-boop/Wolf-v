@@ -104,10 +104,40 @@ pub fn match_shortcut<'a>(
         .map(|s| (s, rest))
 }
 
+/// URL for a shortcut plus the text typed after its keyword (may be empty).
+///
+/// - no text → the shortcut's own URL as written (`https://chat.qwen.ai/plugins` opens as-is;
+///   a URL with `{q}` falls back to its site root, so `yt` opens YouTube)
+/// - with text → the shortcut's URL with `{q}` replaced by the text
+pub fn resolve_shortcut(sc: &SearchShortcut, text: &str) -> Option<(String, String)> {
+    let raw = sc.url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let text = text.trim();
+    let url = if text.is_empty() {
+        if raw.contains(QUERY_PLACEHOLDER) {
+            root_of(raw)
+        } else {
+            raw.to_string()
+        }
+    } else if raw.contains(QUERY_PLACEHOLDER) {
+        raw.replace(QUERY_PLACEHOLDER, &crate::lyrics::url_encode_component(text))
+    } else {
+        raw.to_string()
+    };
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let host = host_of(&url);
+    Some((url, host))
+}
+
 /// Where the typed query would go: `(url to open, icon host)`. `None` when there is nothing
 /// to open (empty query, or a shortcut with no URL).
 ///
-/// - `yt` → the shortcut's site (its root URL, no search)
+/// - `yt` → the shortcut's own URL (`yt` → YouTube home, `qwen` → the full shortcut URL)
 /// - `yt cute cat` → the shortcut's URL with `{q}` replaced by `cute cat`
 /// - `cute cat` → the search engine URL with `{q}` replaced by the whole text
 pub fn resolve(
@@ -120,20 +150,7 @@ pub fn resolve(
         return None;
     }
     if let Some((sc, rest)) = match_shortcut(q, shortcuts) {
-        let url = if rest.is_empty() {
-            root_of(&sc.url)
-        } else if sc.url.contains(QUERY_PLACEHOLDER) {
-            sc.url
-                .replace(QUERY_PLACEHOLDER, &crate::lyrics::url_encode_component(rest))
-        } else {
-            sc.url.clone()
-        };
-        let url = url.trim().to_string();
-        if url.is_empty() {
-            return None;
-        }
-        let host = host_of(&url);
-        return Some((url, host));
+        return resolve_shortcut(sc, rest);
     }
     let (_, template, host) = engine(engine_id);
     let url = template.replace(QUERY_PLACEHOLDER, &crate::lyrics::url_encode_component(q));
@@ -344,6 +361,40 @@ mod tests {
         assert_eq!(icon_host("yt", "google", &sc), "youtube.com");
         assert_eq!(icon_host("yt cute", "google", &sc), "youtube.com");
         assert_eq!(icon_host("yts", "google", &sc), "google.com");
+    }
+
+    #[test]
+    fn shortcut_urls_keep_their_path_and_work_without_a_keyword() {
+        let sc = SearchShortcut {
+            key: "qwen".into(),
+            url: "https://chat.qwen.ai/plugins".into(),
+        };
+        // A shortcut URL with a path opens exactly as written (no root stripping).
+        let (url, host) = resolve("qwen", "google", &[sc.clone()]).unwrap();
+        assert_eq!(url, "https://chat.qwen.ai/plugins");
+        assert_eq!(host, "chat.qwen.ai");
+        // A URL with {q} and no text still falls back to the site root (yt → youtube.com).
+        let yt = SearchShortcut {
+            key: "yt".into(),
+            url: "https://www.youtube.com/results?search_query={q}".into(),
+        };
+        assert_eq!(resolve("yt", "google", &[yt.clone()]).unwrap().0, "https://www.youtube.com");
+        // Typed after the keyword (keyword already consumed) → {q} replaced.
+        assert_eq!(
+            resolve_shortcut(&yt, "cute cat").unwrap().0,
+            "https://www.youtube.com/results?search_query=cute%20cat"
+        );
+        // Empty text on the consumed shortcut → its own URL (root for a {q} template).
+        assert_eq!(resolve_shortcut(&yt, "").unwrap().0, "https://www.youtube.com");
+        assert_eq!(
+            resolve_shortcut(&sc, "").unwrap().0,
+            "https://chat.qwen.ai/plugins"
+        );
+        // A shortcut with no {q} and some text just opens its URL.
+        assert_eq!(
+            resolve_shortcut(&sc, "anything").unwrap().0,
+            "https://chat.qwen.ai/plugins"
+        );
     }
 
     #[test]

@@ -59,7 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_HOTKEY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WM_HOTKEY, WM_KILLFOCUS, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW,
     WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -1972,6 +1973,16 @@ unsafe extern "system" fn wnd_proc(
                 });
             }
             LRESULT(1)
+        }
+        WM_KILLFOCUS => {
+            // Clicking anywhere outside the Island leaves the Ctrl+Space search bar.
+            with_ctx(|ctx| {
+                if ctx.ui.search_bar_open {
+                    let eff = ctx.ui.close_search_bar();
+                    apply_effects(ctx, eff);
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HOTKEY => {
             if wparam.0 == HOTKEY_SEARCH_ID as usize {
