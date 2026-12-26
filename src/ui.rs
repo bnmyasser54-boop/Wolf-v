@@ -171,6 +171,7 @@ pub enum WidgetAction {
     ToggleLyricsDynamicWidth,
     SetLyricsAlign(&'static str),
     SetLyricsTransition(&'static str),
+    ToggleLyricsExpandedKaraoke,
     ToggleAutoBtLyricsOffset,
     NudgeSongLyricOffset(f32),
     ResetSongLyricOffset,
@@ -1809,6 +1810,13 @@ impl UiState {
             && self.media.is_playing
             && self.config.lyrics_idle_lines.clamp(1, 3) == 1
             && self.config.lyrics_transition == "karaoke";
+        // Word-by-word sweep on the active line of the expanded lyrics page.
+        let expanded_karaoke_active = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Media
+            && self.has_expanded_lyrics()
+            && self.lyric_is_real
+            && self.media.is_playing
+            && self.config.lyrics_expanded_karaoke;
 
         let wavy_active = self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Media
@@ -1839,6 +1847,7 @@ impl UiState {
         self.is_spring_moving()
             || eq_active
             || karaoke_active
+            || expanded_karaoke_active
             || wavy_active
             || lyric_animating
             || title_marquee_active
@@ -2071,7 +2080,9 @@ impl UiState {
                 if self.wants_live_spectrum() {
                     25_000 // 40Hz crisp live WASAPI FFT visualizer & wavy progress
                 } else {
-                    33_333 // 30Hz smooth EQ/wavy when expanded
+                    // 30Hz smooth EQ/wavy when expanded (also the word-by-word karaoke sweep
+                    // in the expanded lyrics page)
+                    33_333
                 }
             } else if (self.is_lyric_pill_active()
                 && self.config.lyrics_idle_lines.clamp(1, 3) == 1
@@ -3055,6 +3066,10 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.lyrics_idle_lines = n.clamp(1, 3);
                     self.lyric_cur_w = 0.0;
                     self.lyric_scroll_px = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleLyricsExpandedKaraoke => {
+                    self.config.lyrics_expanded_karaoke = !self.config.lyrics_expanded_karaoke;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ToggleLyricsDynamicWidth => {
@@ -9338,6 +9353,32 @@ WidgetAction::SelectSearchTab(tab) => {
                         lyr_align,
                         crisp,
                     );
+                    // Word-by-word karaoke sweep on the active line.
+                    if self.config.lyrics_expanded_karaoke {
+                        let kp = self.karaoke_progress();
+                        if kp > 0.002 {
+                            let glow_col = Rgba::new(
+                                (0.78 + accent.r * 0.22).min(1.0),
+                                (0.78 + accent.g * 0.22).min(1.0),
+                                (0.78 + accent.b * 0.22).min(1.0),
+                                a,
+                            );
+                            draw_wrapped_block_karaoke(
+                                r,
+                                &self.exp_lyr_cur,
+                                tx,
+                                active_y + shift,
+                                tw,
+                                active_h,
+                                family,
+                                700,
+                                glow_col,
+                                lyr_align,
+                                crisp,
+                                kp,
+                            );
+                        }
+                    }
                 }
                 if !self.exp_lyr_next.lines.is_empty() {
                     let a = 0.44 * ease;
@@ -9372,6 +9413,29 @@ WidgetAction::SelectSearchTab(tab) => {
             let song_off = self.current_song_offset();
             let stage_hov = stage_rect.contains(self.mouse_x, self.mouse_y);
             if stage_hov {
+                // Word-level indicator: real word timings vs words spread over the line.
+                let word_synced = crate::lyrics::has_real_word_timing(&self.lyrics.lines);
+                r.draw_text(
+                    if word_synced {
+                        tr.lyrics_word_sync_on
+                    } else {
+                        tr.lyrics_word_sync_off
+                    },
+                    stage_x + 10.0,
+                    stage_y + 5.0,
+                    120.0,
+                    18.0,
+                    family,
+                    8.5 * fscale,
+                    700,
+                    if word_synced {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.55)
+                    },
+                    TextAlign::Left,
+                    crisp,
+                );
                 let bh = 18.0;
                 let by = stage_y + 5.0;
                 let minus_rect = RectF {
@@ -12469,6 +12533,26 @@ WidgetAction::SelectSearchTab(tab) => {
                             crisp,
                         );
                     }
+
+                    // Word-by-word karaoke highlight on the expanded (Now Playing) lyrics page.
+                    let exp_karaoke = self.config.lyrics_expanded_karaoke;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_exp_karaoke_title,
+                        tr.lyrics_exp_karaoke_sub,
+                        exp_karaoke,
+                        WidgetAction::ToggleLyricsExpandedKaraoke,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
 
                     // Lyric text alignment selector (Left | Center | Right)
                     let la = self.config.lyrics_align.clone();
@@ -16741,6 +16825,14 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "lyrics loi bai hat karaoke sync offset bluetooth font",
     },
     SettingsCatalogItem {
+        id: "lyrics_expanded_karaoke",
+        tab: StudioTab::Island,
+        scroll_y: 640.0,
+        title: |t| t.lyrics_exp_karaoke_title,
+        subtitle: |t| t.lyrics_exp_karaoke_sub,
+        keywords: "karaoke word by word lyrics page expanded tu tung tu",
+    },
+    SettingsCatalogItem {
         id: "spotify_auth",
         tab: StudioTab::Island,
         scroll_y: 780.0,
@@ -17537,6 +17629,16 @@ mod tests {
     }
 
     #[test]
+    fn expanded_lyrics_karaoke_setting_toggles() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert!(ui.config.lyrics_expanded_karaoke);
+        let _ = click_action(&mut ui, WidgetAction::ToggleLyricsExpandedKaraoke);
+        assert!(!ui.config.lyrics_expanded_karaoke);
+        let _ = click_action(&mut ui, WidgetAction::ToggleLyricsExpandedKaraoke);
+        assert!(ui.config.lyrics_expanded_karaoke);
+    }
+
+    #[test]
     fn karaoke_progress_follows_word_timings() {
         let mut ui = make_test_ui(AppConfig::default());
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
@@ -17554,6 +17656,8 @@ mod tests {
                     text: "world".to_string(),
                 },
             ],
+        
+        word_synced: false,
         });
         ui.lyric_line_idx = Some(0);
         // Halfway through the first word (6 of 11 characters are "Hello ").
@@ -18078,6 +18182,8 @@ mod tests {
             time_secs: 1.0,
             text: "Nếu lời nói mày không thể giữ thì còn giá trị gì lời thề?".to_string(),
             words: Vec::new(),
+        
+        word_synced: false,
         });
         ui.lyric_is_real = true;
         ui.lyric_active_sublines = 2;
@@ -18287,6 +18393,8 @@ mod tests {
             time_secs: 1.0,
             text: "Hello world".into(),
             words: Vec::new(),
+        
+        word_synced: false,
         });
 
         let (_, h_default, _) = ui.target_size();
@@ -18371,6 +18479,8 @@ mod tests {
             time_secs: 1.0,
             text: "Lyric A".into(),
             words: Vec::new(),
+        
+        word_synced: false,
         });
 
         ui.widgets.push(HitItem {
@@ -18512,6 +18622,8 @@ mod tests {
             time_secs: 1.0,
             text: "Visible lyric line".to_string(),
             words: Vec::new(),
+        
+        word_synced: false,
         });
         ui.lyric_is_real = true;
 

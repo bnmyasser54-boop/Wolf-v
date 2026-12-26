@@ -38,6 +38,9 @@ pub struct LyricLine {
     /// spread across the line span so the karaoke sweep is still word-by-word.
     #[serde(default)]
     pub words: Vec<LyricWord>,
+    /// True when `words` came from a word-synced source (not synthesized from the line span).
+    #[serde(default)]
+    pub word_synced: bool,
 }
 
 impl LyricLine {
@@ -873,6 +876,16 @@ pub fn synthesize_words(start: f64, end: f64, text: &str) -> Vec<LyricWord> {
     out
 }
 
+/// True when the lyrics carry real word-level timing (yrc / TTML spans / enhanced LRC),
+/// not words merely synthesized from the line span.
+pub fn has_real_word_timing(lines: &[LyricLine]) -> bool {
+    lines
+        .iter()
+        .filter(|l| !l.text.is_empty())
+        .take(4)
+        .any(|l| l.word_synced && l.words.len() >= 2)
+}
+
 /// Inserts empty instrumental-break clear markers (`text: ""`) after sung lines with a known
 /// end timestamp when followed by a >5s silence.
 const INSTRUMENTAL_GAP_SECS: f64 = 5.0;
@@ -889,6 +902,7 @@ fn insert_instrumental_breaks(
         let text = std::mem::take(&mut timed_lines[i].text);
         let mut words = std::mem::take(&mut timed_lines[i].words);
         let is_empty = text.is_empty();
+        let word_synced = !words.is_empty();
         if words.is_empty() && !is_empty {
             // Line-only source: spread the words over the line's span (same span the old
             // linear karaoke sweep used) so the highlight still moves word by word.
@@ -902,6 +916,7 @@ fn insert_instrumental_breaks(
             time_secs: start,
             text,
             words,
+            word_synced,
         });
         if is_empty {
             continue;
@@ -918,6 +933,7 @@ fn insert_instrumental_breaks(
                             time_secs: end,
                             text: String::new(),
                             words: Vec::new(),
+                            word_synced: false,
                         });
                     }
                 } else if let Some(dur) = song_secs {
@@ -926,6 +942,7 @@ fn insert_instrumental_breaks(
                             time_secs: end,
                             text: String::new(),
                             words: Vec::new(),
+                            word_synced: false,
                         });
                     }
                 }
@@ -2765,6 +2782,7 @@ pub fn apply_sponsorblock_mv_shift(
             time_secs: cm,
             text: String::new(),
             words: Vec::new(),
+            word_synced: false,
         });
     }
     lines.sort_by(|a, b| {
@@ -3147,6 +3165,68 @@ fn fetch_unison_by_video_id(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Second-chance lookup for **word-level** lyrics when the primary source was line-only:
+/// Unison community lyrics (TTML spans) by YouTube video id, then NetEase `yrc`.
+/// Returns `Some(lines)` only when the result really carries word timings.
+fn fetch_word_synced_lyrics(
+    http: &mut WinHttpClient,
+    raw_title: &str,
+    raw_artist: &str,
+    duration_secs: f64,
+    video_id: Option<&str>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<Vec<LyricLine>> {
+    let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
+    let clean_title = truncate_chars(&raw_ct, 160);
+    let clean_artist = truncate_chars(&raw_ca, 120);
+    if clean_title.is_empty() || cancelled() {
+        return None;
+    }
+
+    // 1. Unison community word-synced lyrics, keyed by YouTube video id.
+    let vid = video_id
+        .map(str::to_string)
+        .filter(|v| is_valid_yt_video_id(v))
+        .or_else(|| {
+            if cancelled() {
+                None
+            } else {
+                resolve_youtube_video_id(http, raw_title, &clean_title, &clean_artist, duration_secs)
+            }
+        });
+    if let Some(vid) = vid {
+        if !cancelled() {
+            let (mut u_lines, exact_vid, _clean) =
+                fetch_unison_by_video_id(http, &vid, &clean_title, &clean_artist, duration_secs);
+            if has_real_word_timing(&u_lines) {
+                if !exact_vid && !cancelled() {
+                    maybe_align_mv_lyrics(
+                        http,
+                        &mut u_lines,
+                        None,
+                        raw_title,
+                        &clean_title,
+                        &clean_artist,
+                        duration_secs,
+                        "",
+                        Some(&vid),
+                    );
+                }
+                return Some(u_lines);
+            }
+        }
+    }
+
+    // 2. NetEase Cloud Music `yrc` (per-word timings).
+    if !clean_artist.is_empty() && !cancelled() {
+        let (lines, _ok) = fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
+        if has_real_word_timing(&lines) {
+            return Some(lines);
+        }
+    }
+    None
+}
+
 fn fetch_synced_lyrics(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -4001,16 +4081,66 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                             continue;
                         }
 
+                        let primary_has_words = has_real_word_timing(&outcome.lines);
+                        let primary_lines = outcome.lines;
                         notify_ui(TrackLyrics {
-                            track_key,
-                            status: if outcome.lines.is_empty() {
+                            track_key: track_key.clone(),
+                            status: if primary_lines.is_empty() {
                                 LyricStatus::NotFound
                             } else {
                                 LyricStatus::Ready
                             },
-                            lines: outcome.lines,
+                            lines: primary_lines.clone(),
                             duration_secs: outcome.duration_secs,
                         });
+
+                        // Word-by-word upgrade: the primary source was line-only (LRCLIB), so
+                        // try word-synced sources (Unison TTML, NetEase yrc) and swap the
+                        // lyrics in when a real word-timed version exists.
+                        if !primary_has_words && primary_lines.len() > 2 && duration_secs >= 15.0 {
+                            let mut upgrade_cancelled = false;
+                            let upgraded = {
+                                let mut check_cancel = || {
+                                    if let Ok(newer) = rx.try_recv() {
+                                        pending = Some(newer);
+                                        upgrade_cancelled = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                fetch_word_synced_lyrics(
+                                    &mut http,
+                                    &title,
+                                    &artist,
+                                    duration_secs,
+                                    video_id.as_deref(),
+                                    &mut check_cancel,
+                                )
+                            };
+                            if !upgrade_cancelled {
+                                if let Some(lines) = upgraded {
+                                    if outcome.clean && duration_secs >= 15.0 {
+                                        disk_cache.store(
+                                            &cache_key,
+                                            &lines,
+                                            Some(duration_secs),
+                                            unix_secs(),
+                                        );
+                                    }
+                                    if let Some(entry) = cache.get_mut(&cache_key) {
+                                        entry.0 = lines.clone();
+                                        entry.1 = Some(duration_secs);
+                                    }
+                                    notify_ui(TrackLyrics {
+                                        track_key,
+                                        status: LyricStatus::Ready,
+                                        lines,
+                                        duration_secs: Some(duration_secs),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4317,6 +4447,26 @@ mod tests {
     }
 
     #[test]
+    fn has_real_word_timing_distinguishes_sources() {
+        let yrc = "[1000,2000](1000,800,0)Hello (1800,1200,0)world\n[5000,1500](5000,1500,0)Again";
+        let yrc_lines = parse_yrc(yrc, Some(20.0));
+        assert!(has_real_word_timing(&yrc_lines));
+        assert!(yrc_lines[0].word_synced);
+        // Plain LRC: words are synthesized from the line span → not word-synced.
+        let lrc_lines = parse_lrc("[00:10.00]Hello world again\n[00:20.00]Next line");
+        assert!(!has_real_word_timing(&lrc_lines));
+        assert!(lrc_lines[0].words.len() == 3);
+        assert!(!lrc_lines[0].word_synced);
+        // TTML with <span> words counts as word-synced.
+        let ttml = r#"<p begin="1.0" end="3.0"><span begin="1.0" end="1.6">Hello</span><span begin="1.6" end="3.0"> world</span></p>"#;
+        let ttml_lines = parse_ttml_lines(ttml, Some(30.0));
+        assert!(has_real_word_timing(&ttml_lines));
+        // Enhanced LRC counts too.
+        let enh = parse_lrc("[00:10.00]<00:10.00>Hello <00:10.50>world\n[00:20.00]Next");
+        assert!(has_real_word_timing(&enh));
+    }
+
+    #[test]
     fn synthesize_words_spreads_time_by_character_count() {
         let words = synthesize_words(10.0, 12.0, "ab cdef");
         assert_eq!(words.len(), 2);
@@ -4337,6 +4487,8 @@ mod tests {
             time_secs: 1.5,
             text: "Xin chào".into(),
             words: Vec::new(),
+        
+        word_synced: false,
         }];
         cache.store("Song|Artist", &sample, Some(200.0), 10);
         cache.store("NoLyric|Artist", &[], None, 10);
@@ -4382,13 +4534,17 @@ mod tests {
                 text: "Em hãy cứ lang thang dưới những tán cây".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 254.0,
                 text: "Câu cuối".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
         ];
         assert!(apply_sponsorblock_mv_shift(
             &mut studio_lines,
@@ -4427,19 +4583,25 @@ mod tests {
                 text: "Verse 1".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 115.0,
                 text: "Verse 2".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 205.0,
                 text: "Final line".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
         ];
         assert!(apply_sponsorblock_mv_shift(
             &mut skit_lines,
@@ -4471,13 +4633,17 @@ mod tests {
                 text: "Nỗi buồn là giọt sương đang rơi trên mắt em và anh".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 175.58,
                 text: "Như vậy thôi".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
         ];
         assert!(apply_sponsorblock_mv_shift(
             &mut lines,
@@ -4493,6 +4659,8 @@ mod tests {
             time_secs: 15.65,
             text: "Opening line".into(),
             words: Vec::new(),
+        
+        word_synced: false,
         }];
         assert!(!apply_sponsorblock_mv_shift(
             &mut same_dur,
@@ -4541,19 +4709,25 @@ mod tests {
                 text: "Cách đây vài năm thôi".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 273.57,
                 text: "Câu chuyện thật đẹp".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 282.81,
                 text: String::new(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
         ];
         assert!(apply_sponsorblock_mv_shift(
             &mut unshifted,
@@ -4593,19 +4767,25 @@ mod tests {
                 text: "Anh như thấy quá khứ chúng ta quay về".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 271.10,
                 text: "Một ngày chúng ta sẽ bình an suốt đời".into(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
             LyricLine {
                 time_secs: 283.17,
                 text: String::new(),
             
                 words: Vec::new(),
-            },
+            
+            word_synced: false,
+        },
         ];
         assert!(apply_sponsorblock_mv_shift(
             &mut long_mv,
