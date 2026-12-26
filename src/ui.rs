@@ -1276,42 +1276,6 @@ impl UiState {
         }
     }
 
-    /// The word the sweep is on right now: its text, its weight range inside the line and a
-    /// glow factor that rises quickly at the word's start and fades by its end. Driven by the
-    /// same smoothed progress as the sweep itself, so the glow and the highlight never drift.
-    fn karaoke_word_fx(&self) -> Option<(String, f32, f32, f32)> {
-        let idx = self.lyric_line_idx?;
-        let line = self.lyrics.lines.get(idx)?;
-        if line.words.is_empty() {
-            return None;
-        }
-        let total: f32 = line
-            .words
-            .iter()
-            .map(|w| Self::lyric_word_weight(&w.text))
-            .sum();
-        if total <= 0.0 {
-            return None;
-        }
-        let p = self.karaoke_shown.clamp(0.0, 1.0);
-        let mut acc = 0.0f32;
-        for w in &line.words {
-            let ww = Self::lyric_word_weight(&w.text);
-            let (p0, p1) = (acc / total, (acc + ww) / total);
-            acc += ww;
-            if p >= p0 && p < p1 {
-                let t = ((p - p0) / (p1 - p0).max(0.0001)).clamp(0.0, 1.0);
-                let anim = if t < 0.12 {
-                    t / 0.12
-                } else {
-                    (1.0 - t) / 0.88
-                };
-                return Some((w.text.trim().to_string(), p0, p1, anim.max(0.0)));
-            }
-        }
-        None
-    }
-
     /// Advances the smoothed karaoke sweep toward its target (called every tick).
     fn advance_karaoke(&mut self, dt: f32) {
         let target = self.karaoke_target();
@@ -6351,17 +6315,6 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            let word_fx = if self.config.lyrics_word_glow {
-                                self.karaoke_word_fx()
-                            } else {
-                                None
-                            };
-                            let fx = word_fx.as_ref().map(|(t, p0, p1, a)| KaraokeWordFx {
-                                text: t.as_str(),
-                                p0: *p0,
-                                p1: *p1,
-                                anim: *a,
-                            });
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -6375,7 +6328,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                fx.as_ref(),
+                                self.config.lyrics_word_glow,
                             );
                         }
                     }
@@ -9760,17 +9713,6 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
-                            let word_fx = if self.config.lyrics_word_glow {
-                                self.karaoke_word_fx()
-                            } else {
-                                None
-                            };
-                            let fx = word_fx.as_ref().map(|(t, p0, p1, an)| KaraokeWordFx {
-                                text: t.as_str(),
-                                p0: *p0,
-                                p1: *p1,
-                                anim: *an,
-                            });
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -9784,7 +9726,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
-                                fx.as_ref(),
+                                self.config.lyrics_word_glow,
                             );
                         }
                     }
@@ -16795,126 +16737,12 @@ fn draw_wrapped_block(
     }
 }
 
-/// Glow/pop on the word that is being sung right now.
-struct KaraokeWordFx<'a> {
-    text: &'a str,
-    /// Progress fractions where the word starts and ends (same scale as the sweep progress).
-    p0: f32,
-    p1: f32,
-    /// 1.0 the moment the word starts, decaying to 0.
-    anim: f32,
-}
-
-/// Maps a karaoke progress fraction to (wrapped line index, x offset inside the line, line width).
-fn karaoke_progress_point(block: &WrappedBlock, w: f32, progress: f32) -> (usize, f32, f32) {
-    let count = block.lines.len();
-    if count == 0 {
-        return (0, 0.0, 0.0);
-    }
-    let total_w: f32 = block
-        .widths
-        .iter()
-        .copied()
-        .map(|lw| lw.min(w).max(1.0))
-        .sum();
-    if total_w <= 1.0 {
-        return (0, 0.0, 0.0);
-    }
-    let mut rem = total_w * progress.clamp(0.0, 1.0);
-    for (i, &raw_lw) in block.widths.iter().enumerate() {
-        let lw = raw_lw.min(w).max(1.0);
-        if rem <= lw {
-            return (i, rem, lw);
-        }
-        rem -= lw;
-    }
-    let last = count - 1;
-    let lw = block.widths[last].min(w).max(1.0);
-    (last, lw, lw)
-}
-
-/// Draws the glowing "pop" on the word being sung: a soft halo around the word plus a bright
-/// core that grows slightly right at the word's start and fades out.
-#[allow(clippy::too_many_arguments)]
-fn draw_karaoke_word_glow(
-    r: &mut NativeRenderer,
-    block: &WrappedBlock,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    family: &str,
-    weight: u16,
-    color: Rgba,
-    align: TextAlign,
-    crisp: bool,
-    fx: &KaraokeWordFx,
-) {
-    let count = block.lines.len();
-    if count == 0 || w <= 2.0 || fx.text.is_empty() || fx.anim <= 0.02 {
-        return;
-    }
-    let (li, x0, lw) = karaoke_progress_point(block, w, fx.p0);
-    let (li2, x1, _) = karaoke_progress_point(block, w, fx.p1);
-    // The word wrapped onto the next sub-line: skip (its box would be wrong).
-    if li != li2 || x1 <= x0 + 0.5 {
-        return;
-    }
-    let sz = block.fit_sz;
-    let line_h = if count == 1 {
-        h
-    } else {
-        (sz * 1.26).max(13.5)
-    };
-    let top = if count == 1 {
-        y
-    } else {
-        y + (h - line_h * count as f32) * 0.5
-    };
-    let dy = if count == 1 {
-        y
-    } else {
-        top + line_h * li as f32
-    };
-    let line_left = match align {
-        TextAlign::Left => x,
-        TextAlign::Right => x + (w - lw).max(0.0),
-        TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
-    };
-    let wx = line_left + x0;
-    let box_w = (x1 - x0) + 28.0;
-    let anim = fx.anim.clamp(0.0, 1.0);
-    // Soft halo: faint offset copies of the word at the SAME font size (so the text layout is
-    // cached — no per-frame re-layout lag, and no second "pop" animation on top of the sweep).
-    let glow = Rgba::new(color.r, color.g, color.b, color.a * 0.30 * anim);
-    for (ox, oy) in [
-        (-1.5f32, 0.0f32),
-        (1.5, 0.0),
-        (0.0, -1.5),
-        (0.0, 1.5),
-        (-1.0, -1.0),
-        (1.0, 1.0),
-        (-1.0, 1.0),
-        (1.0, -1.0),
-    ] {
-        r.draw_text(
-            fx.text,
-            wx + ox,
-            dy + oy,
-            box_w,
-            line_h,
-            family,
-            sz,
-            weight,
-            glow,
-            TextAlign::Left,
-            crisp,
-        );
-    }
-}
-
 /// Draws a sequential line-by-line karaoke highlight overlay across a wrapped lyric block:
 /// sweeps sub-line 0 left-to-right from 0%→100% FIRST, then sub-line 1, then sub-line 2...
+///
+/// With `soft_edge` the leading edge is feathered (a gradient from the lit color to transparent
+/// over ~half a line height) — the same idea as Apple Music / AMLL's word mask — instead of a
+/// hard clip, which is what makes the sweep look like a glow rather than a cut.
 #[allow(clippy::too_many_arguments)]
 fn draw_wrapped_block_karaoke(
     r: &mut NativeRenderer,
@@ -16929,7 +16757,7 @@ fn draw_wrapped_block_karaoke(
     align: TextAlign,
     crisp: bool,
     progress: f32,
-    fx: Option<&KaraokeWordFx>,
+    soft_edge: bool,
 ) {
     let count = block.lines.len();
     if count == 0 || w <= 2.0 || color.a <= 0.01 {
@@ -16944,10 +16772,6 @@ fn draw_wrapped_block_karaoke(
         .sum();
     if total_w <= 1.0 {
         return;
-    }
-    // Glow halo on the word being sung, drawn behind the crisp swept text.
-    if let Some(fx) = fx {
-        draw_karaoke_word_glow(r, block, x, y, w, h, family, weight, color, align, crisp, fx);
     }
     let mut rem = total_w * progress.clamp(0.0, 1.0);
     let line_h = if count == 1 {
@@ -16989,21 +16813,40 @@ fn draw_wrapped_block_karaoke(
         } else {
             (dy - 2.0, line_h + 4.0, dy - 2.0, line_h + 4.0)
         };
-        r.push_rect_clip(line_left, clip_y, sub_lit, clip_h);
-        r.draw_text(
-            line,
-            draw_x,
-            text_y,
-            box_w,
-            text_h,
-            family,
-            sz,
-            weight,
-            color,
-            align,
-            crisp,
-        );
-        r.pop_rect_clip();
+        if soft_edge {
+            // Soft leading edge: solid up to the sweep point, then fading out over half a line.
+            let fade = (line_h * 0.5).max(2.0);
+            r.draw_text_hgradient(
+                line,
+                draw_x,
+                text_y,
+                box_w,
+                text_h,
+                family,
+                sz,
+                weight,
+                color,
+                align,
+                line_left + sub_lit,
+                fade,
+            );
+        } else {
+            r.push_rect_clip(line_left, clip_y, sub_lit, clip_h);
+            r.draw_text(
+                line,
+                draw_x,
+                text_y,
+                box_w,
+                text_h,
+                family,
+                sz,
+                weight,
+                color,
+                align,
+                crisp,
+            );
+            r.pop_rect_clip();
+        }
     }
 }
 
@@ -18197,74 +18040,6 @@ mod tests {
         ui.config.search_bar_enabled = false;
         let _ = ui.open_search_bar();
         assert!(!ui.search_bar_open);
-    }
-
-    #[test]
-    fn karaoke_word_fx_follows_the_sweep_progress() {
-        let mut ui = make_test_ui(AppConfig::default());
-        ui.lyrics.lines.push(crate::lyrics::LyricLine {
-            time_secs: 10.0,
-            text: "Hello world".to_string(),
-            words: vec![
-                crate::lyrics::LyricWord {
-                    start: 10.0,
-                    end: 11.0,
-                    text: "Hello ".to_string(),
-                },
-                crate::lyrics::LyricWord {
-                    start: 13.0,
-                    end: 14.0,
-                    text: "world".to_string(),
-                },
-            ],
-            word_synced: true,
-        });
-        ui.lyric_line_idx = Some(0);
-        let w1 = UiState::lyric_word_weight("Hello ");
-        let w2 = UiState::lyric_word_weight("world");
-        let total = w1 + w2;
-        // 6% into the first word: the glow is half way up its quick rise.
-        ui.karaoke_shown = w1 * 0.06 / total;
-        let (t, p0, p1, anim) = ui.karaoke_word_fx().expect("active word");
-        assert_eq!(t, "Hello");
-        assert!(p0 < 0.01);
-        assert!((p1 - w1 / total).abs() < 0.01);
-        assert!((anim - 0.5).abs() < 0.05, "anim = {anim}");
-        // Peak at 12% of the word, then it fades to zero by the word's end.
-        ui.karaoke_shown = w1 * 0.12 / total;
-        let (_, _, _, anim) = ui.karaoke_word_fx().expect("active word");
-        assert!(anim > 0.95, "anim = {anim}");
-        ui.karaoke_shown = w1 * 0.9 / total;
-        let (_, _, _, anim) = ui.karaoke_word_fx().expect("active word");
-        assert!(anim < 0.15, "anim = {anim}");
-        // Second word glows once the sweep reaches it.
-        ui.karaoke_shown = (w1 + w2 * 0.12) / total;
-        let (t, p0, _, anim) = ui.karaoke_word_fx().expect("active word");
-        assert_eq!(t, "world");
-        assert!((p0 - w1 / total).abs() < 0.01);
-        assert!(anim > 0.95, "anim = {anim}");
-        // At the very end of the line there is no active word.
-        ui.karaoke_shown = 1.0;
-        assert!(ui.karaoke_word_fx().is_none());
-    }
-
-    #[test]
-    fn karaoke_progress_point_maps_progress_across_wrapped_lines() {
-        let block = WrappedBlock {
-            lines: vec!["ab".to_string(), "cd".to_string()],
-            widths: vec![100.0, 100.0],
-            fit_sz: 12.0,
-        };
-        let (li, x, lw) = karaoke_progress_point(&block, 100.0, 0.25);
-        assert_eq!(li, 0);
-        assert!((x - 50.0).abs() < 0.01);
-        assert!((lw - 100.0).abs() < 0.01);
-        let (li, x, _) = karaoke_progress_point(&block, 100.0, 0.75);
-        assert_eq!(li, 1);
-        assert!((x - 50.0).abs() < 0.01);
-        let (li, x, _) = karaoke_progress_point(&block, 100.0, 1.0);
-        assert_eq!(li, 1);
-        assert!((x - 100.0).abs() < 0.01);
     }
 
     #[test]

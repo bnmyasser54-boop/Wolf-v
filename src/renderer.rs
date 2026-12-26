@@ -2334,6 +2334,83 @@ impl NativeRenderer {
             );
         });
     }
+
+    /// Draws text with a horizontal gradient brush: solid `color` up to `lit_x`, then fading to
+    /// transparent over `fade_w`. Used for the soft-edged karaoke sweep (the feathered leading
+    /// edge of Apple Music / AMLL's word mask) instead of a hard clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_hgradient(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        lit_x: f32,
+        fade_w: f32,
+    ) {
+        if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
+            return;
+        }
+        let Some(fmt) = self.get_text_format(family, size, weight, align, false) else {
+            return;
+        };
+        let lit = (lit_x - x).max(0.0);
+        let fade = fade_w.max(0.5);
+        let total = (lit + fade).max(1.0);
+        let lit_frac = (lit / total).clamp(0.0, 1.0);
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color.to_d2d(),
+            },
+            D2D1_GRADIENT_STOP {
+                position: lit_frac,
+                color: color.to_d2d(),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: Rgba::new(color.r, color.g, color.b, 0.0).to_d2d(),
+            },
+        ];
+        let Some(brush) = self.make_linear_brush(&stops) else {
+            return;
+        };
+        let sx = x.round();
+        let sy = y.round();
+        unsafe {
+            brush.SetStartPoint(D2D_POINT_2F {
+                x,
+                y: sy + h * 0.5,
+            });
+            brush.SetEndPoint(D2D_POINT_2F {
+                x: x + total,
+                y: sy + h * 0.5,
+            });
+            brush.SetOpacity(1.0);
+            with_utf16(text, |wide| {
+                let rect = D2D_RECT_F {
+                    left: sx,
+                    top: sy,
+                    right: sx + w,
+                    bottom: sy + h,
+                };
+                self.dc.DrawText(
+                    wide,
+                    &fmt,
+                    &rect,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            });
+        }
+    }
 }
 
 /// Detects browser fallback app icons (Chrome, Edge, Brave, Opera, Cốc Cốc):

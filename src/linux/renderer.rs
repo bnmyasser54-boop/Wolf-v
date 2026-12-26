@@ -2007,6 +2007,32 @@ impl NativeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Fallback for the Windows gradient text draw: clips hard at `lit_x` (no soft fade).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_hgradient(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        lit_x: f32,
+        _fade_w: f32,
+    ) {
+        let lit_w = (lit_x - x).max(0.0);
+        if lit_w <= 0.5 {
+            return;
+        }
+        self.push_rect_clip(x, y, lit_w.min(w), h);
+        self.draw_text(text, x, y, w, h, family, size, weight, color, align, false);
+        self.pop_rect_clip();
+    }
+
     pub fn draw_text(
         &mut self,
         text: &str,
