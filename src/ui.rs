@@ -172,6 +172,7 @@ pub enum WidgetAction {
     SetLyricsAlign(&'static str),
     SetLyricsTransition(&'static str),
     ToggleLyricsExpandedKaraoke,
+    ToggleLyricsWordGlow,
     ToggleLyricsSources,
     ToggleAutoBtLyricsOffset,
     NudgeSongLyricOffset(f32),
@@ -1264,6 +1265,39 @@ impl UiState {
         self.karaoke_shown.clamp(0.0, 1.0)
     }
 
+    /// The word being sung right now: its text, its weight range inside the line (same scale as
+    /// the sweep progress) and a pop factor that starts at 1.0 when the word begins and decays.
+    fn karaoke_word_fx(&self) -> Option<(String, f32, f32, f32)> {
+        let idx = self.lyric_line_idx?;
+        let line = self.lyrics.lines.get(idx)?;
+        if line.words.is_empty() {
+            return None;
+        }
+        let eff_pos = (self.display_pos_secs
+            - (crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset()))
+        .max(0.0);
+        let total: f32 = line
+            .words
+            .iter()
+            .map(|w| Self::lyric_word_weight(&w.text))
+            .sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let mut acc = 0.0f32;
+        for w in &line.words {
+            let ww = Self::lyric_word_weight(&w.text);
+            let (p0, p1) = (acc / total, (acc + ww) / total);
+            acc += ww;
+            if eff_pos >= w.start && eff_pos < w.end {
+                let t = ((eff_pos - w.start) / 0.20).clamp(0.0, 1.0);
+                let anim = (1.0 - t).powi(2) as f32;
+                return Some((w.text.trim().to_string(), p0, p1, anim));
+            }
+        }
+        None
+    }
+
     /// Advances the smoothed karaoke sweep toward its target (called every tick).
     fn advance_karaoke(&mut self, dt: f32) {
         let target = self.karaoke_target();
@@ -1740,6 +1774,22 @@ impl UiState {
             )
         } else if self.is_edge_tucked() {
             ((68.0 * scale).round(), 4.5, 2.25)
+        } else if self.search_bar_open && self.config.search_bar_compact {
+            // Tiny bar: icon + a small field that grows in width as you type. (Checked before
+            // the lyric pill so the pill shrinks to the search bar even while lyrics play.)
+            let h = (26.0 * scale).round();
+            let icon = 15.0 * scale;
+            let w = (7.0 * scale + icon + 5.0 * scale + self.search_bar_text_w + 14.0 * scale)
+                .clamp((64.0 * scale).min(CANVAS_W - 16.0), CANVAS_W - 16.0);
+            (w, h, h * 0.5)
+        } else if self.search_bar_open {
+            // Same compact pill; wide enough for the search text, never taller.
+            let h = self.compact_pill_h(scale).round();
+            let w = self
+                .idle_measured_w
+                .clamp(h, 420.0)
+                .max((300.0 * scale).min(CANVAS_W - 16.0));
+            (w, h, h * 0.5)
         } else if self.is_lyric_pill_active() {
             // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
             // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
@@ -1809,21 +1859,6 @@ impl UiState {
                 h.min(CANVAS_H - 20.0),
                 r,
             )
-        } else if self.search_bar_open && self.config.search_bar_compact {
-            // Tiny bar: icon + a small field that grows in width as you type.
-            let h = (26.0 * scale).round();
-            let icon = 15.0 * scale;
-            let w = (7.0 * scale + icon + 5.0 * scale + self.search_bar_text_w + 14.0 * scale)
-                .clamp((64.0 * scale).min(CANVAS_W - 16.0), CANVAS_W - 16.0);
-            (w, h, h * 0.5)
-        } else if self.search_bar_open {
-            // Same compact pill; wide enough for the search text, never taller.
-            let h = self.compact_pill_h(scale).round();
-            let w = self
-                .idle_measured_w
-                .clamp(h, 420.0)
-                .max((300.0 * scale).min(CANVAS_W - 16.0));
-            (w, h, h * 0.5)
         } else if self.is_idle_brand_pill() {
             let h = self.compact_pill_h(scale).round();
             (h, h, h * 0.5)
@@ -3172,6 +3207,10 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.lyrics_idle_lines = n.clamp(1, 3);
                     self.lyric_cur_w = 0.0;
                     self.lyric_scroll_px = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleLyricsWordGlow => {
+                    self.config.lyrics_word_glow = !self.config.lyrics_word_glow;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ToggleLyricsSources => {
@@ -6293,6 +6332,17 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
+                            let word_fx = if self.config.lyrics_word_glow {
+                                self.karaoke_word_fx()
+                            } else {
+                                None
+                            };
+                            let fx = word_fx.as_ref().map(|(t, p0, p1, a)| KaraokeWordFx {
+                                text: t.as_str(),
+                                p0: *p0,
+                                p1: *p1,
+                                anim: *a,
+                            });
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -6306,6 +6356,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
+                                fx.as_ref(),
                             );
                         }
                     }
@@ -9689,6 +9740,17 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
+                            let word_fx = if self.config.lyrics_word_glow {
+                                self.karaoke_word_fx()
+                            } else {
+                                None
+                            };
+                            let fx = word_fx.as_ref().map(|(t, p0, p1, an)| KaraokeWordFx {
+                                text: t.as_str(),
+                                p0: *p0,
+                                p1: *p1,
+                                anim: *an,
+                            });
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -9702,6 +9764,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 lyr_align,
                                 crisp,
                                 kp,
+                                fx.as_ref(),
                             );
                         }
                     }
@@ -12874,6 +12937,26 @@ WidgetAction::SelectSearchTab(tab) => {
                         tr.lyrics_exp_karaoke_sub,
                         exp_karaoke,
                         WidgetAction::ToggleLyricsExpandedKaraoke,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // Glow/pop on the word being sung (karaoke).
+                    let word_glow = self.config.lyrics_word_glow;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_word_glow_title,
+                        tr.lyrics_word_glow_sub,
+                        word_glow,
+                        WidgetAction::ToggleLyricsWordGlow,
                         accent,
                         family,
                         fscale,
@@ -16692,6 +16775,130 @@ fn draw_wrapped_block(
     }
 }
 
+/// Glow/pop on the word that is being sung right now.
+struct KaraokeWordFx<'a> {
+    text: &'a str,
+    /// Progress fractions where the word starts and ends (same scale as the sweep progress).
+    p0: f32,
+    p1: f32,
+    /// 1.0 the moment the word starts, decaying to 0.
+    anim: f32,
+}
+
+/// Maps a karaoke progress fraction to (wrapped line index, x offset inside the line, line width).
+fn karaoke_progress_point(block: &WrappedBlock, w: f32, progress: f32) -> (usize, f32, f32) {
+    let count = block.lines.len();
+    if count == 0 {
+        return (0, 0.0, 0.0);
+    }
+    let total_w: f32 = block
+        .widths
+        .iter()
+        .copied()
+        .map(|lw| lw.min(w).max(1.0))
+        .sum();
+    if total_w <= 1.0 {
+        return (0, 0.0, 0.0);
+    }
+    let mut rem = total_w * progress.clamp(0.0, 1.0);
+    for (i, &raw_lw) in block.widths.iter().enumerate() {
+        let lw = raw_lw.min(w).max(1.0);
+        if rem <= lw {
+            return (i, rem, lw);
+        }
+        rem -= lw;
+    }
+    let last = count - 1;
+    let lw = block.widths[last].min(w).max(1.0);
+    (last, lw, lw)
+}
+
+/// Draws the glowing "pop" on the word being sung: a soft halo around the word plus a bright
+/// core that grows slightly right at the word's start and fades out.
+#[allow(clippy::too_many_arguments)]
+fn draw_karaoke_word_glow(
+    r: &mut NativeRenderer,
+    block: &WrappedBlock,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    family: &str,
+    weight: u16,
+    color: Rgba,
+    align: TextAlign,
+    crisp: bool,
+    fx: &KaraokeWordFx,
+) {
+    let count = block.lines.len();
+    if count == 0 || w <= 2.0 || fx.text.is_empty() || fx.anim <= 0.02 {
+        return;
+    }
+    let (li, x0, lw) = karaoke_progress_point(block, w, fx.p0);
+    let (li2, x1, _) = karaoke_progress_point(block, w, fx.p1);
+    // The word wrapped onto the next sub-line: skip (its box would be wrong).
+    if li != li2 || x1 <= x0 + 0.5 {
+        return;
+    }
+    let sz = block.fit_sz;
+    let line_h = if count == 1 {
+        h
+    } else {
+        (sz * 1.26).max(13.5)
+    };
+    let top = if count == 1 {
+        y
+    } else {
+        y + (h - line_h * count as f32) * 0.5
+    };
+    let dy = if count == 1 {
+        y
+    } else {
+        top + line_h * li as f32
+    };
+    let line_left = match align {
+        TextAlign::Left => x,
+        TextAlign::Right => x + (w - lw).max(0.0),
+        TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
+    };
+    let wx = line_left + x0;
+    let box_w = (x1 - x0) + 28.0;
+    let anim = fx.anim.clamp(0.0, 1.0);
+    // Soft halo: four faint offset copies around the word.
+    let glow = Rgba::new(color.r, color.g, color.b, color.a * 0.5 * anim);
+    for (ox, oy) in [(-1.3f32, 0.0f32), (1.3, 0.0), (0.0, -1.3), (0.0, 1.3)] {
+        r.draw_text(
+            fx.text,
+            wx + ox,
+            dy + oy,
+            box_w,
+            line_h,
+            family,
+            sz,
+            weight,
+            glow,
+            TextAlign::Left,
+            false,
+        );
+    }
+    // Bright core that pops slightly larger right when the word starts.
+    let pop_sz = sz * (1.0 + 0.08 * anim);
+    let core = Rgba::new(1.0, 1.0, 1.0, color.a.min(1.0));
+    r.draw_text(
+        fx.text,
+        wx,
+        dy - (pop_sz - sz) * 0.45,
+        box_w,
+        line_h,
+        family,
+        pop_sz,
+        weight,
+        core,
+        TextAlign::Left,
+        crisp,
+    );
+}
+
 /// Draws a sequential line-by-line karaoke highlight overlay across a wrapped lyric block:
 /// sweeps sub-line 0 left-to-right from 0%→100% FIRST, then sub-line 1, then sub-line 2...
 #[allow(clippy::too_many_arguments)]
@@ -16708,6 +16915,7 @@ fn draw_wrapped_block_karaoke(
     align: TextAlign,
     crisp: bool,
     progress: f32,
+    fx: Option<&KaraokeWordFx>,
 ) {
     let count = block.lines.len();
     if count == 0 || w <= 2.0 || color.a <= 0.01 {
@@ -16778,6 +16986,9 @@ fn draw_wrapped_block_karaoke(
             crisp,
         );
         r.pop_rect_clip();
+    }
+    if let Some(fx) = fx {
+        draw_karaoke_word_glow(r, block, x, y, w, h, family, weight, color, align, crisp, fx);
     }
 }
 
@@ -17168,6 +17379,14 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         title: |t| t.lyrics_exp_karaoke_title,
         subtitle: |t| t.lyrics_exp_karaoke_sub,
         keywords: "karaoke word by word lyrics page expanded tu tung tu",
+    },
+    SettingsCatalogItem {
+        id: "lyrics_word_glow",
+        tab: StudioTab::Island,
+        scroll_y: 690.0,
+        title: |t| t.lyrics_word_glow_title,
+        subtitle: |t| t.lyrics_word_glow_sub,
+        keywords: "glow word karaoke pop highlight sang tu tung tu",
     },
     SettingsCatalogItem {
         id: "spotify_auth",
@@ -17966,6 +18185,70 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_word_fx_targets_the_sung_word_with_a_decaying_pop() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 10.0,
+            text: "Hello world".to_string(),
+            words: vec![
+                crate::lyrics::LyricWord {
+                    start: 10.0,
+                    end: 11.0,
+                    text: "Hello ".to_string(),
+                },
+                crate::lyrics::LyricWord {
+                    start: 13.0,
+                    end: 14.0,
+                    text: "world".to_string(),
+                },
+            ],
+            word_synced: true,
+        });
+        ui.lyric_line_idx = Some(0);
+        // Right at the word start the pop is at full strength.
+        ui.display_pos_secs = 10.0;
+        let (t, p0, p1, anim) = ui.karaoke_word_fx().expect("active word");
+        assert_eq!(t, "Hello");
+        assert!(p0.abs() < 0.01 && p1 > 0.3 && p1 < 0.7, "p0 = {p0}, p1 = {p1}");
+        assert!((anim - 1.0).abs() < 0.01, "anim = {anim}");
+        // 0.1s in: (1 - 0.5)^2 = 0.25.
+        ui.display_pos_secs = 10.1;
+        let (_, _, _, anim) = ui.karaoke_word_fx().expect("active word");
+        assert!((anim - 0.25).abs() < 0.02, "anim = {anim}");
+        // Later in the word the pop has faded out.
+        ui.display_pos_secs = 10.5;
+        let (_, _, _, anim) = ui.karaoke_word_fx().expect("active word");
+        assert!(anim < 0.01, "anim = {anim}");
+        // In the pause between the words there is no active word.
+        ui.display_pos_secs = 12.0;
+        assert!(ui.karaoke_word_fx().is_none());
+        // Second word: the range starts after the first word's weight.
+        ui.display_pos_secs = 13.0;
+        let (t, p0, _, _) = ui.karaoke_word_fx().expect("active word");
+        assert_eq!(t, "world");
+        assert!(p0 > 0.4, "p0 = {p0}");
+    }
+
+    #[test]
+    fn karaoke_progress_point_maps_progress_across_wrapped_lines() {
+        let block = WrappedBlock {
+            lines: vec!["ab".to_string(), "cd".to_string()],
+            widths: vec![100.0, 100.0],
+            fit_sz: 12.0,
+        };
+        let (li, x, lw) = karaoke_progress_point(&block, 100.0, 0.25);
+        assert_eq!(li, 0);
+        assert!((x - 50.0).abs() < 0.01);
+        assert!((lw - 100.0).abs() < 0.01);
+        let (li, x, _) = karaoke_progress_point(&block, 100.0, 0.75);
+        assert_eq!(li, 1);
+        assert!((x - 50.0).abs() < 0.01);
+        let (li, x, _) = karaoke_progress_point(&block, 100.0, 1.0);
+        assert_eq!(li, 1);
+        assert!((x - 100.0).abs() < 0.01);
+    }
+
+    #[test]
     fn karaoke_sweep_eases_and_ignores_small_backward_jitter() {
         let mut ui = make_test_ui(AppConfig::default());
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
@@ -18046,6 +18329,16 @@ mod tests {
         let mut fx = Vec::new();
         ui.reorder_lyrics_source(0, 0, &mut fx);
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn lyrics_word_glow_setting_toggles() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert!(ui.config.lyrics_word_glow);
+        let _ = click_action(&mut ui, WidgetAction::ToggleLyricsWordGlow);
+        assert!(!ui.config.lyrics_word_glow);
+        let _ = click_action(&mut ui, WidgetAction::ToggleLyricsWordGlow);
+        assert!(ui.config.lyrics_word_glow);
     }
 
     #[test]
@@ -18578,6 +18871,51 @@ mod tests {
         ui.collapse_at = Some(Instant::now() - std::time::Duration::from_secs(1));
         ui.tick(1.0 / 60.0);
         assert!(ui.expanded);
+    }
+
+    #[test]
+    fn compact_search_bar_shrinks_even_while_lyrics_are_playing() {
+        let cfg = AppConfig {
+            show_lyrics: true,
+            lyrics_idle_lines: 3,
+            search_bar_compact: true,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".to_string();
+        ui.media.artist = "Artist".to_string();
+        ui.lyrics.track_key = "Song|Artist".to_string();
+        ui.lyrics.status = LyricStatus::Ready;
+        for i in 0..3 {
+            ui.lyrics.lines.push(crate::lyrics::LyricLine {
+                time_secs: i as f64 * 5.0,
+                text: format!("Line {}", i + 1),
+                words: Vec::new(),
+                word_synced: false,
+            });
+        }
+        ui.lyric_is_real = true;
+        // Lyrics pill is taller than the compact search bar.
+        let (_, lyric_h, _) = ui.target_size();
+        assert!(lyric_h > 40.0, "lyric pill h = {lyric_h}");
+        // Opening the compact search bar must shrink it to the tiny bar.
+        ui.search_bar_open = true;
+        let (_, h, _) = ui.target_size();
+        assert!(h <= 27.0, "compact search bar h = {h}");
+        // Non-compact search bar still uses the normal pill height (not the 3-line height).
+        ui.config.search_bar_compact = false;
+        let (_, h2, _) = ui.target_size();
+        assert!(h2 < lyric_h, "search bar h = {h2}, lyric h = {lyric_h}");
     }
 
     #[test]
