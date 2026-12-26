@@ -1167,6 +1167,9 @@ impl UiState {
                     && !self.is_lyric_pill_active()))
     }
 
+    /// Karaoke sweep position (0..1) of the current line. Follows the word-by-word timings
+    /// when the line has them (NetEase yrc, TTML spans, enhanced LRC — or words synthesized
+    /// from the line span), so the highlight pauses on held words and jumps on fast ones.
     fn karaoke_progress(&self) -> f32 {
         let Some(idx) = self.lyric_line_idx else {
             return 1.0;
@@ -1174,6 +1177,29 @@ impl UiState {
         let Some(cur_line) = self.lyrics.lines.get(idx) else {
             return 1.0;
         };
+        let eff_pos = (self.display_pos_secs
+            - (crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset()))
+        .max(0.0);
+        if !cur_line.words.is_empty() {
+            let mut total = 0.0f32;
+            let mut sung = 0.0f32;
+            for w in &cur_line.words {
+                let len = w.text.chars().count().max(1) as f32;
+                total += len;
+                let frac = if eff_pos >= w.end {
+                    1.0
+                } else if eff_pos <= w.start {
+                    0.0
+                } else {
+                    ((eff_pos - w.start) / (w.end - w.start).max(0.02)).clamp(0.0, 1.0) as f32
+                };
+                sung += len * frac;
+            }
+            if total > 0.0 {
+                return (sung / total).clamp(0.0, 1.0);
+            }
+        }
+        // Line-only fallback: sweep linearly across the line span.
         let next_time = self
             .lyrics
             .lines
@@ -1183,9 +1209,6 @@ impl UiState {
             .map(|l| l.time_secs)
             .unwrap_or(cur_line.time_secs + 4.0);
         let span = (next_time - cur_line.time_secs).clamp(1.0, 12.0);
-        let eff_pos = (self.display_pos_secs
-            - (crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset()))
-        .max(0.0);
         ((eff_pos - cur_line.time_secs) / span).clamp(0.0, 1.0) as f32
     }
 
@@ -17514,6 +17537,42 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_progress_follows_word_timings() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 10.0,
+            text: "Hello world".to_string(),
+            words: vec![
+                crate::lyrics::LyricWord {
+                    start: 10.0,
+                    end: 11.0,
+                    text: "Hello ".to_string(),
+                },
+                crate::lyrics::LyricWord {
+                    start: 13.0,
+                    end: 14.0,
+                    text: "world".to_string(),
+                },
+            ],
+        });
+        ui.lyric_line_idx = Some(0);
+        // Halfway through the first word (6 of 11 characters are "Hello ").
+        ui.display_pos_secs = 10.5;
+        let p = ui.karaoke_progress();
+        assert!((p - 3.0 / 11.0).abs() < 0.02, "p = {p}");
+        // In the pause between the words the sweep holds still (no linear drift).
+        ui.display_pos_secs = 12.0;
+        let p2 = ui.karaoke_progress();
+        assert!((p2 - 6.0 / 11.0).abs() < 0.02, "p2 = {p2}");
+        // After the last word the whole line is lit.
+        ui.display_pos_secs = 14.5;
+        assert!((ui.karaoke_progress() - 1.0).abs() < 0.001);
+        // Before the first word nothing is lit.
+        ui.display_pos_secs = 9.5;
+        assert!(ui.karaoke_progress() < 0.001);
+    }
+
+    #[test]
     fn prayer_names_language_and_chime_settings_switch() {
         let mut ui = make_test_ui(AppConfig::default());
         assert_eq!(ui.config.prayer_names_lang, "en");
@@ -18018,6 +18077,7 @@ mod tests {
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 1.0,
             text: "Nếu lời nói mày không thể giữ thì còn giá trị gì lời thề?".to_string(),
+            words: Vec::new(),
         });
         ui.lyric_is_real = true;
         ui.lyric_active_sublines = 2;
@@ -18226,6 +18286,7 @@ mod tests {
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 1.0,
             text: "Hello world".into(),
+            words: Vec::new(),
         });
 
         let (_, h_default, _) = ui.target_size();
@@ -18309,6 +18370,7 @@ mod tests {
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 1.0,
             text: "Lyric A".into(),
+            words: Vec::new(),
         });
 
         ui.widgets.push(HitItem {
@@ -18449,6 +18511,7 @@ mod tests {
         ui.lyrics.lines.push(crate::lyrics::LyricLine {
             time_secs: 1.0,
             text: "Visible lyric line".to_string(),
+            words: Vec::new(),
         });
         ui.lyric_is_real = true;
 

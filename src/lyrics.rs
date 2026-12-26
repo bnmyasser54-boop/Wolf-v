@@ -21,10 +21,41 @@ use windows::Win32::Networking::WinHttp::{
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+/// One word (or syllable) with its own timing — drives the word-by-word karaoke sweep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LyricWord {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,
+    /// Word-level timings. Real timings come from NetEase `yrc`, TTML (`<span>` words, e.g.
+    /// Apple Music / Unison) and enhanced LRC (`<mm:ss.xx>`); line-only sources get words
+    /// spread across the line span so the karaoke sweep is still word-by-word.
+    #[serde(default)]
+    pub words: Vec<LyricWord>,
+}
+
+impl LyricLine {
+    /// Moves every word of the line by `delta` seconds (MV intro shift).
+    fn shift_words(&mut self, delta: f64) {
+        for w in &mut self.words {
+            w.start = (w.start + delta).max(0.0);
+            w.end = (w.end + delta).max(w.start);
+        }
+    }
+
+    /// Scales every word of the line by `ratio` (speed-edited tracks).
+    fn scale_words(&mut self, ratio: f64) {
+        for w in &mut self.words {
+            w.start = (w.start * ratio).max(0.0);
+            w.end = (w.end * ratio).max(w.start);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -715,7 +746,7 @@ fn is_credit_or_notice_line(t: &str) -> bool {
 
 /// Removes inline Enhanced LRC word timestamps (`<mm:ss.xx>` or `<h:mm:ss.xx>`) and optional
 /// trailing `[bg: ...]` tags, returning `(clean_text, last_word_timestamp_secs)`.
-fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
+fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>, Vec<LyricWord>) {
     // Strip trailing `[bg: ...]` background vocal markup if present
     let main = match raw.rfind("[bg:") {
         Some(i) if raw[i..].trim_end().ends_with(']') => raw[..i].trim_end(),
@@ -724,10 +755,16 @@ fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
 
     let mut out = String::with_capacity(main.len());
     let mut last_word_ts: Option<f64> = None;
+    // (word start, text) for each `<mm:ss.xx>` marker: the text that follows belongs to it.
+    let mut segs: Vec<(f64, String)> = Vec::new();
     let mut i = 0;
     while let Some(rel_open) = main[i..].find('<') {
         let open = i + rel_open;
-        out.push_str(&main[i..open]);
+        let text_before = &main[i..open];
+        out.push_str(text_before);
+        if let Some(last) = segs.last_mut() {
+            last.1.push_str(text_before);
+        }
         if let Some(rel_close) = main[open + 1..].find('>') {
             let inner = &main[open + 1..open + 1 + rel_close];
             if let Some(ts) = parse_lrc_timestamp(inner) {
@@ -735,6 +772,7 @@ fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
                     Some(prev) => prev.max(ts),
                     None => ts,
                 });
+                segs.push((ts, String::new()));
                 i = open + 1 + rel_close + 1;
                 continue;
             }
@@ -742,8 +780,97 @@ fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
         out.push('<');
         i = open + 1;
     }
-    out.push_str(&main[i..]);
-    (out.split_whitespace().collect::<Vec<_>>().join(" "), last_word_ts)
+    let tail = &main[i..];
+    out.push_str(tail);
+    if let Some(last) = segs.last_mut() {
+        last.1.push_str(tail);
+    }
+    let mut words: Vec<LyricWord> = Vec::new();
+    for (idx, (ts, text)) in segs.iter().enumerate() {
+        let t = text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let end = segs
+            .get(idx + 1)
+            .map(|(n, _)| *n)
+            .unwrap_or(*ts + 0.6)
+            .max(*ts);
+        words.push(LyricWord {
+            start: *ts,
+            end,
+            text: t.to_string(),
+        });
+    }
+    (
+        out.split_whitespace().collect::<Vec<_>>().join(" "),
+        last_word_ts,
+        words,
+    )
+}
+
+/// A parsed lyric line before it becomes a `LyricLine` (carries word timings when known).
+struct TimedLine {
+    start: f64,
+    end: Option<f64>,
+    text: String,
+    words: Vec<LyricWord>,
+}
+
+impl TimedLine {
+    fn new(start: f64, end: Option<f64>, text: String, words: Vec<LyricWord>) -> Self {
+        Self {
+            start,
+            end,
+            text,
+            words,
+        }
+    }
+}
+
+/// Splits a line into words that keep their trailing spaces, and spreads `start..end` across
+/// them by character count. Used when the lyric source has no word-level timing.
+pub fn synthesize_words(start: f64, end: f64, text: &str) -> Vec<LyricWord> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            cur.push(ch);
+            in_ws = true;
+        } else if in_ws {
+            parts.push(std::mem::take(&mut cur));
+            cur.push(ch);
+            in_ws = false;
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    let total: usize = parts.iter().map(|p| p.chars().count()).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let span = (end - start).max(0.05);
+    let mut out = Vec::with_capacity(parts.len());
+    let mut acc = 0usize;
+    for p in parts {
+        let len = p.chars().count();
+        let ws = start + span * (acc as f64 / total as f64);
+        acc += len;
+        let we = start + span * (acc as f64 / total as f64);
+        out.push(LyricWord {
+            start: ws,
+            end: we.max(ws),
+            text: p,
+        });
+    }
+    out
 }
 
 /// Inserts empty instrumental-break clear markers (`text: ""`) after sung lines with a known
@@ -751,32 +878,46 @@ fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
 const INSTRUMENTAL_GAP_SECS: f64 = 5.0;
 
 fn insert_instrumental_breaks(
-    mut timed_lines: Vec<(f64, Option<f64>, String)>,
+    mut timed_lines: Vec<TimedLine>,
     song_secs: Option<f64>,
 ) -> Vec<LyricLine> {
     let mut out = Vec::with_capacity(timed_lines.len() + 4);
     let n = timed_lines.len();
     for i in 0..n {
-        let start = timed_lines[i].0;
-        let end_opt = timed_lines[i].1;
-        let text = std::mem::take(&mut timed_lines[i].2);
+        let start = timed_lines[i].start;
+        let end_opt = timed_lines[i].end;
+        let text = std::mem::take(&mut timed_lines[i].text);
+        let mut words = std::mem::take(&mut timed_lines[i].words);
         let is_empty = text.is_empty();
+        if words.is_empty() && !is_empty {
+            // Line-only source: spread the words over the line's span (same span the old
+            // linear karaoke sweep used) so the highlight still moves word by word.
+            let span = timed_lines
+                .get(i + 1)
+                .map(|l| (l.start - start).clamp(1.0, 12.0))
+                .unwrap_or(4.0);
+            words = synthesize_words(start, start + span, &text);
+        }
         out.push(LyricLine {
             time_secs: start,
             text,
+            words,
         });
         if is_empty {
             continue;
         }
         if let Some(end) = end_opt {
             if end > start {
-                let next_start = timed_lines.get(i + 1).map(|(s, _, _)| *s);
-                let next_is_empty = timed_lines.get(i + 1).is_some_and(|(_, _, t)| t.is_empty());
+                let next_start = timed_lines.get(i + 1).map(|l| l.start);
+                let next_is_empty = timed_lines
+                    .get(i + 1)
+                    .is_some_and(|l| l.text.is_empty());
                 if let Some(ns) = next_start {
                     if !next_is_empty && ns - end > INSTRUMENTAL_GAP_SECS {
                         out.push(LyricLine {
                             time_secs: end,
                             text: String::new(),
+                            words: Vec::new(),
                         });
                     }
                 } else if let Some(dur) = song_secs {
@@ -784,6 +925,7 @@ fn insert_instrumental_breaks(
                         out.push(LyricLine {
                             time_secs: end,
                             text: String::new(),
+                            words: Vec::new(),
                         });
                     }
                 }
@@ -839,7 +981,7 @@ fn split_inline_lrc_segments(line: &str) -> Vec<&str> {
 }
 
 pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
-    let mut entries: Vec<(f64, Option<f64>, String)> = Vec::new();
+    let mut entries: Vec<TimedLine> = Vec::new();
     let mut offset_secs: f64 = 0.0;
 
     for raw_line in lrc.lines() {
@@ -881,7 +1023,12 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
                 continue;
             }
 
-            let (cleaned, last_word_ts) = strip_enhanced_lrc_tags(cursor.trim());
+            let (cleaned, last_word_ts, mut words) = strip_enhanced_lrc_tags(cursor.trim());
+            // Word stamps are absolute; the [offset:...] tag shifts the whole file.
+            for w in &mut words {
+                w.start = (w.start - offset_secs).max(0.0);
+                w.end = (w.end - offset_secs).max(w.start);
+            }
             if !cleaned.is_empty() && is_credit_or_notice_line(&cleaned) {
                 continue;
             }
@@ -912,15 +1059,20 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
                 } else {
                     text_opt.as_ref().cloned().unwrap_or_default()
                 };
-                entries.push((start, end_opt, line_text));
+                let line_words = if ti == 0 { std::mem::take(&mut words) } else { Vec::new() };
+                entries.push(TimedLine::new(start, end_opt, line_text, line_words));
             }
         }
     }
 
-    if !entries.iter().any(|(_, _, t)| !t.is_empty()) {
+    if !entries.iter().any(|l| !l.text.is_empty()) {
         return Vec::new();
     }
-    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    entries.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     insert_instrumental_breaks(entries, song_secs)
 }
 
@@ -1100,6 +1252,7 @@ fn select_retimed_original(
     let ratio = edit.ratio(current_dur, orig_dur)?;
     for line in &mut lines {
         line.time_secs = (line.time_secs * ratio).max(0.0);
+        line.scale_words(ratio);
     }
     Some(lines)
 }
@@ -1316,7 +1469,7 @@ fn yrc_stamp(s: &str) -> Option<(i32, i32, &str)> {
 /// Parses NetEase word-timed `yrc` (`[start,dur](start,dur,0)word...`) into clean synced lines
 /// with accurate instrumental gap markers (>5s silence clears the last sung line!).
 pub fn parse_yrc(text: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
-    let mut entries: Vec<(f64, Option<f64>, String)> = Vec::new();
+    let mut entries: Vec<TimedLine> = Vec::new();
     for raw in text.lines() {
         let trimmed = raw.trim();
         let Some((head, mut rest)) = trimmed.strip_prefix('[').and_then(|r| r.split_once(']'))
@@ -1330,9 +1483,29 @@ pub fn parse_yrc(text: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
             continue;
         };
         let mut line_text = String::new();
+        let mut words: Vec<LyricWord> = Vec::new();
         while let Some(c) = rest.chars().next() {
-            if let Some((_, _, after)) = yrc_stamp(rest) {
+            if let Some((w_start, w_dur, after)) = yrc_stamp(rest) {
                 rest = after;
+                // The text up to the next stamp is this word (YRC gives per-syllable times).
+                let mut seg = String::new();
+                while let Some(cc) = rest.chars().next() {
+                    if yrc_stamp(rest).is_some() {
+                        break;
+                    }
+                    seg.push(cc);
+                    rest = &rest[cc.len_utf8()..];
+                }
+                if !seg.is_empty() {
+                    let ws = w_start as f64 / 1000.0;
+                    let we = ((w_start + w_dur.max(0)) as f64 / 1000.0).max(ws);
+                    line_text.push_str(&seg);
+                    words.push(LyricWord {
+                        start: ws,
+                        end: we,
+                        text: seg,
+                    });
+                }
             } else {
                 line_text.push(c);
                 rest = &rest[c.len_utf8()..];
@@ -1348,7 +1521,7 @@ pub fn parse_yrc(text: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
         } else {
             None
         };
-        entries.push((start, end, cleaned));
+        entries.push(TimedLine::new(start, end, cleaned, words));
         if entries.len() >= 2000 {
             break;
         }
@@ -1356,7 +1529,11 @@ pub fn parse_yrc(text: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
     if entries.is_empty() {
         return Vec::new();
     }
-    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    entries.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     insert_instrumental_breaks(entries, song_secs)
 }
 
@@ -1387,7 +1564,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 11;
+const DISK_CACHE_VERSION: u32 = 12;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2570,18 +2747,24 @@ pub fn apply_sponsorblock_mv_shift(
 
     for line in lines.iter_mut() {
         let mut t = line.time_secs;
+        let mut delta = 0.0;
         for &(seg_start, seg_end) in &interior {
             if seg_start <= t + 0.5 {
                 t += seg_end - seg_start;
+                delta += seg_end - seg_start;
             }
         }
         line.time_secs = t.max(0.0);
+        if delta != 0.0 {
+            line.shift_words(delta);
+        }
     }
 
     for cm in clear_markers {
         lines.push(LyricLine {
             time_secs: cm,
             text: String::new(),
+            words: Vec::new(),
         });
     }
     lines.sort_by(|a, b| {
@@ -2790,9 +2973,64 @@ fn extract_xml_attr<'a>(tag_attrs: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+/// Word timings inside a TTML `<p>`: every `<span begin="..." end="...">word</span>`.
+fn parse_ttml_words(inner: &str) -> Vec<LyricWord> {
+    let mut words: Vec<LyricWord> = Vec::new();
+    let mut rest = inner;
+    while let Some(open) = rest.find("<span") {
+        let after = &rest[open + 5..];
+        let next_ch = after.chars().next().unwrap_or(' ');
+        if !next_ch.is_whitespace() && next_ch != '>' {
+            rest = after;
+            continue;
+        }
+        let Some(tag_end) = after.find('>') else {
+            break;
+        };
+        let attrs = &after[..tag_end];
+        let body_start = &after[tag_end + 1..];
+        let Some(close) = body_start.find("</span>") else {
+            break;
+        };
+        let body = &body_start[..close];
+        rest = &body_start[close + 7..];
+        // strip any nested tags inside the span, keep its spaces
+        let mut text = String::with_capacity(body.len());
+        let mut in_tag = false;
+        for ch in body.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => text.push(ch),
+                _ => {}
+            }
+        }
+        let text = decode_xml_entities(&text);
+        if text.is_empty() {
+            continue;
+        }
+        match (
+            extract_xml_attr(attrs, "begin").and_then(parse_ttml_clock),
+            extract_xml_attr(attrs, "end").and_then(parse_ttml_clock),
+        ) {
+            (Some(b), e) => words.push(LyricWord {
+                start: b.max(0.0),
+                end: e.unwrap_or(b).max(b).max(0.0),
+                text,
+            }),
+            (None, _) => {
+                if let Some(last) = words.last_mut() {
+                    last.text.push_str(&text);
+                }
+            }
+        }
+    }
+    words
+}
+
 /// Lightweight zero-crate TTML `<p begin="..." end="...">...</p>` parser for community synced lyrics.
 pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
-    let mut timed_lines: Vec<(f64, Option<f64>, String)> = Vec::new();
+    let mut timed_lines: Vec<TimedLine> = Vec::new();
     let mut rest = xml;
     while let Some(open) = rest.find("<p") {
         if timed_lines.len() >= 2000 {
@@ -2831,12 +3069,19 @@ pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
             let decoded = decode_xml_entities(&stripped);
             let clean: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
             if !clean.is_empty() && !is_credit_or_notice_line(&clean) {
-                timed_lines.push((begin.max(0.0), end_opt.map(|e| e.max(0.0)), clean));
+                let words = parse_ttml_words(inner);
+                timed_lines.push(TimedLine::new(
+                    begin.max(0.0),
+                    end_opt.map(|e| e.max(0.0)),
+                    clean,
+                    words,
+                ));
             }
         }
     }
     timed_lines.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
+        a.start
+            .partial_cmp(&b.start)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     insert_instrumental_breaks(timed_lines, song_dur)
@@ -4010,6 +4255,77 @@ mod tests {
         assert_eq!(lines[2].text, "Again");
         assert_eq!(lines[3].text, "");
         assert!((lines[3].time_secs - 13.5).abs() < 0.01);
+        // Word-by-word timings from the yrc stamps: "Hello " 1.0..1.8, "world" 1.8..3.0.
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "Hello ");
+        assert!((lines[0].words[0].start - 1.0).abs() < 0.01);
+        assert!((lines[0].words[0].end - 1.8).abs() < 0.01);
+        assert_eq!(lines[0].words[1].text, "world");
+        assert!((lines[0].words[1].start - 1.8).abs() < 0.01);
+        assert!((lines[0].words[1].end - 3.0).abs() < 0.01);
+        // A single-word line keeps its word; the empty clear marker has none.
+        assert_eq!(lines[2].words.len(), 1);
+        assert!((lines[2].words[0].end - 13.5).abs() < 0.01);
+        assert!(lines[1].words.is_empty());
+    }
+
+    #[test]
+    fn ttml_spans_give_word_timings_and_line_only_sources_are_synthesized() {
+        let xml = r#"<tt><body><div>
+            <p begin="00:12.500" end="00:16.000"><span begin="12.5" end="12.9">Hello</span><span begin="12.9" end="13.6"> world</span><span begin="13.6" end="15.0"> again</span></p>
+            <p begin="00:20.000" end="00:24.000">Plain line without spans</p>
+        </div></body></tt>"#;
+        let lines = parse_ttml_lines(xml, Some(60.0));
+        let sung: Vec<&LyricLine> = lines.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung.len(), 2);
+        assert_eq!(sung[0].words.len(), 3);
+        assert_eq!(sung[0].words[0].text, "Hello");
+        assert!((sung[0].words[0].start - 12.5).abs() < 0.01);
+        assert!((sung[0].words[0].end - 12.9).abs() < 0.01);
+        assert_eq!(sung[0].words[2].text, " again");
+        assert!((sung[0].words[2].start - 13.6).abs() < 0.01);
+        assert!((sung[0].words[2].end - 15.0).abs() < 0.01);
+        // No spans → words are spread across the line span (20s..24s) by length.
+        let plain = &sung[1].words;
+        assert_eq!(plain.len(), 4);
+        assert!((plain[0].start - 20.0).abs() < 0.01);
+        assert!((plain[3].end - 24.0).abs() < 0.01);
+        assert!(plain.windows(2).all(|w| w[0].end <= w[1].start + 0.001));
+        // Concatenated words rebuild the line text.
+        let rebuilt: String = plain.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(rebuilt, "Plain line without spans");
+    }
+
+    #[test]
+    fn enhanced_lrc_word_tags_become_word_timings() {
+        let lrc = "[00:10.00]<00:10.00>Hello <00:10.50>world <00:11.40>again\n[00:20.00]Next line";
+        let lines = parse_lrc(lrc);
+        let sung: Vec<&LyricLine> = lines.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung.len(), 2);
+        assert_eq!(sung[0].text, "Hello world again");
+        assert_eq!(sung[0].words.len(), 3);
+        assert_eq!(sung[0].words[0].text, "Hello");
+        assert!((sung[0].words[0].start - 10.0).abs() < 0.01);
+        assert!((sung[0].words[0].end - 10.5).abs() < 0.01);
+        assert_eq!(sung[0].words[2].text, "again");
+        assert!((sung[0].words[2].start - 11.4).abs() < 0.01);
+        assert!((sung[0].words[2].end - 12.0).abs() < 0.01); // last word runs 0.6s
+        // Plain line: words synthesized over the line span (20s..next).
+        assert_eq!(sung[1].words.len(), 2);
+        assert!((sung[1].words[0].start - 20.0).abs() < 0.01);
+        assert!(sung[1].words[1].end > sung[1].words[0].end);
+    }
+
+    #[test]
+    fn synthesize_words_spreads_time_by_character_count() {
+        let words = synthesize_words(10.0, 12.0, "ab cdef");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "ab ");
+        assert_eq!(words[1].text, "cdef");
+        assert!((words[0].start - 10.0).abs() < 0.001);
+        assert!((words[0].end - (10.0 + 2.0 * 3.0 / 7.0)).abs() < 0.001);
+        assert!((words[1].end - 12.0).abs() < 0.001);
+        assert!(synthesize_words(0.0, 1.0, "   ").is_empty());
     }
 
     #[test]
@@ -4020,6 +4336,7 @@ mod tests {
         let sample = vec![LyricLine {
             time_secs: 1.5,
             text: "Xin chào".into(),
+            words: Vec::new(),
         }];
         cache.store("Song|Artist", &sample, Some(200.0), 10);
         cache.store("NoLyric|Artist", &[], None, 10);
@@ -4063,10 +4380,14 @@ mod tests {
             LyricLine {
                 time_secs: 13.49,
                 text: "Em hãy cứ lang thang dưới những tán cây".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 254.0,
                 text: "Câu cuối".into(),
+            
+                words: Vec::new(),
             },
         ];
         assert!(apply_sponsorblock_mv_shift(
@@ -4104,14 +4425,20 @@ mod tests {
             LyricLine {
                 time_secs: 10.0,
                 text: "Verse 1".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 115.0,
                 text: "Verse 2".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 205.0,
                 text: "Final line".into(),
+            
+                words: Vec::new(),
             },
         ];
         assert!(apply_sponsorblock_mv_shift(
@@ -4142,10 +4469,14 @@ mod tests {
             LyricLine {
                 time_secs: 15.65,
                 text: "Nỗi buồn là giọt sương đang rơi trên mắt em và anh".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 175.58,
                 text: "Như vậy thôi".into(),
+            
+                words: Vec::new(),
             },
         ];
         assert!(apply_sponsorblock_mv_shift(
@@ -4161,6 +4492,7 @@ mod tests {
         let mut same_dur = vec![LyricLine {
             time_secs: 15.65,
             text: "Opening line".into(),
+            words: Vec::new(),
         }];
         assert!(!apply_sponsorblock_mv_shift(
             &mut same_dur,
@@ -4207,14 +4539,20 @@ mod tests {
             LyricLine {
                 time_secs: 21.22,
                 text: "Cách đây vài năm thôi".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 273.57,
                 text: "Câu chuyện thật đẹp".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 282.81,
                 text: String::new(),
+            
+                words: Vec::new(),
             },
         ];
         assert!(apply_sponsorblock_mv_shift(
@@ -4253,14 +4591,20 @@ mod tests {
             LyricLine {
                 time_secs: 20.30,
                 text: "Anh như thấy quá khứ chúng ta quay về".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 271.10,
                 text: "Một ngày chúng ta sẽ bình an suốt đời".into(),
+            
+                words: Vec::new(),
             },
             LyricLine {
                 time_secs: 283.17,
                 text: String::new(),
+            
+                words: Vec::new(),
             },
         ];
         assert!(apply_sponsorblock_mv_shift(
