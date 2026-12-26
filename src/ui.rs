@@ -16956,7 +16956,7 @@ pub struct KaraokeWordFx<'a> {
 /// Shortest time a "Lift" word animation lasts (seconds). AMLL uses `max(1000ms, word length)`
 /// for the same reason: a 0.2s word would otherwise finish the whole scale/lift/glow envelope
 /// in a blink and read as a fast shake.
-const KARAOKE_LIFT_MIN_SECS: f64 = 1.0;
+const KARAOKE_LIFT_MIN_SECS: f64 = 1.5;
 
 /// Words shorter than this only glow — no scale or lift. In fast lyrics every word would
 /// otherwise start its own grow/shrink at a different phase, which reads as the line shaking.
@@ -16974,13 +16974,15 @@ fn karaoke_lift_env(t: f32) -> (f32, f32) {
         x * x * (3.0 - 2.0 * x)
     };
     // Scale rests at 1.0 — a word must not jump smaller the moment it becomes active — grows
-    // to 1.035 at 65% of its animation and settles back to 1.0.
+    // to 1.03 over the first 40% of its animation, then settles back slowly over the other
+    // 60% (a quick return read as a tremble: the word looked like it was shaking).
     // (No vertical lift: the renderer rounds text y to whole pixels, so a sub-pixel rise
     // snapped a full pixel up and down and read as a hard shake.)
-    let scale = if t < 0.65 {
-        1.0 + 0.035 * ease(t / 0.65)
+    const PEAK: f32 = 1.03;
+    let scale = if t < 0.4 {
+        1.0 + (PEAK - 1.0) * ease(t / 0.4)
     } else {
-        1.035 - 0.035 * ease((t - 0.65) / 0.35)
+        PEAK - (PEAK - 1.0) * ease((t - 0.4) / 0.6)
     };
     let glow = if t < 0.15 {
         ease(t / 0.15)
@@ -18469,26 +18471,28 @@ mod tests {
         let (s0, g0) = karaoke_lift_env(0.0);
         assert!((s0 - 1.0).abs() < 0.001);
         assert!(g0.abs() < 0.001);
-        // Peak at 65%: 1.035 scale, glow holding at 1 until 60% then fading.
-        let (sp, gp) = karaoke_lift_env(0.65);
-        assert!((sp - 1.035).abs() < 0.001, "sp = {sp}");
-        assert!(gp > 0.9, "gp = {gp}");
+        // Peak at 40%: 1.03 scale, glow holding at 1 until 60% then fading.
+        let (sp, gp) = karaoke_lift_env(0.4);
+        assert!((sp - 1.03).abs() < 0.001, "sp = {sp}");
+        assert!(gp > 0.99, "gp = {gp}");
         // Smoothstep: half way up the rise is exactly half the amplitude.
-        let (sh, _) = karaoke_lift_env(0.325);
-        assert!((sh - 1.0175).abs() < 0.001, "sh = {sh}");
+        let (sh, _) = karaoke_lift_env(0.2);
+        assert!((sh - 1.015).abs() < 0.001, "sh = {sh}");
+        // The settle back is slower than the rise (no tremble): at 70% it is still above 1.01.
+        assert!(karaoke_lift_env(0.7).0 > 1.01);
         // Back to rest at the end.
         let (s1, g1) = karaoke_lift_env(1.0);
         assert!((s1 - 1.0).abs() < 0.001);
         assert!(g1.abs() < 0.001);
         // Monotonic rise to the peak, then monotonic fall.
         let mut prev = 0.0;
-        for i in 0..=65 {
+        for i in 0..=40 {
             let sc = karaoke_lift_env(i as f32 / 100.0).0;
             assert!(sc >= prev - 0.0001);
             prev = sc;
         }
         prev = 1.1;
-        for i in 65..=100 {
+        for i in 40..=100 {
             let sc = karaoke_lift_env(i as f32 / 100.0).0;
             assert!(sc <= prev + 0.0001);
             prev = sc;
@@ -18540,19 +18544,19 @@ mod tests {
         assert!((fx[0].scale - 1.0).abs() < 0.01, "scale = {}", fx[0].scale);
         assert!(fx[0].glow < 0.01);
         // 0.45s in: still animating even though the word itself is 0.6s and the envelope
-        // lasts at least KARAOKE_LIFT_MIN_SECS (1.0s) — t = 0.45.
+        // lasts at least KARAOKE_LIFT_MIN_SECS (1.5s) — t = 0.3.
         ui.karaoke_clock = 10.45;
         let fx = ui.karaoke_lift_fxs();
         assert_eq!(fx.len(), 1);
-        assert!(fx[0].scale > 1.02 && fx[0].scale < 1.035, "scale = {}", fx[0].scale);
+        assert!(fx[0].scale > 1.02 && fx[0].scale < 1.031, "scale = {}", fx[0].scale);
         // 0.75s in: the first word is settling while the second has started — two at once.
         ui.karaoke_clock = 10.75;
         let fx = ui.karaoke_lift_fxs();
         assert_eq!(fx.len(), 2, "both words animate at once");
         assert_eq!(fx[1].text, "world");
-        assert!(fx[1].glow > 0.9, "glow = {}", fx[1].glow);
-        // 1.1s after a word started its animation is over, the next one is still running.
-        ui.karaoke_clock = 11.1;
+        assert!(fx[1].glow > 0.5, "glow = {}", fx[1].glow);
+        // 1.6s after a word started its animation is over, the next one is still running.
+        ui.karaoke_clock = 11.6;
         let fx = ui.karaoke_lift_fxs();
         assert!(fx.iter().all(|f| f.text != "Hello"), "Hello finished");
         assert!(fx.iter().any(|f| f.text == "world"));
@@ -18574,13 +18578,13 @@ mod tests {
     #[test]
     fn karaoke_speed_setting_changes_the_lift_duration() {
         let mut ui = make_test_ui(AppConfig::default());
-        assert!((ui.karaoke_lift_secs() - 1.0).abs() < 0.001);
-        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("fast"));
-        assert!((ui.karaoke_lift_secs() - 0.6).abs() < 0.001);
-        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("slow"));
         assert!((ui.karaoke_lift_secs() - 1.5).abs() < 0.001);
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("fast"));
+        assert!((ui.karaoke_lift_secs() - 0.9).abs() < 0.001);
+        let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("slow"));
+        assert!((ui.karaoke_lift_secs() - 2.25).abs() < 0.001);
         let _ = click_action(&mut ui, WidgetAction::SetLyricsKaraokeSpeed("normal"));
-        assert!((ui.karaoke_lift_secs() - 1.0).abs() < 0.001);
+        assert!((ui.karaoke_lift_secs() - 1.5).abs() < 0.001);
     }
 
     #[test]
