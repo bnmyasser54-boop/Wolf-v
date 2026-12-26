@@ -2050,6 +2050,7 @@ impl NativeRenderer {
         _sx: f32,
         _sy: f32,
         _tx: f32,
+        _ty: f32,
         _pivot_x: f32,
         _pivot_y: f32,
     ) {
@@ -2075,6 +2076,7 @@ impl NativeRenderer {
         _sx: f32,
         _sy: f32,
         _tx: f32,
+        _ty: f32,
         _pivot_x: f32,
         _pivot_y: f32,
     ) {
