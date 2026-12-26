@@ -370,7 +370,7 @@ mod tests {
             url: "https://chat.qwen.ai/plugins".into(),
         };
         // A shortcut URL with a path opens exactly as written (no root stripping).
-        let (url, host) = resolve("qwen", "google", &[sc.clone()]).unwrap();
+        let (url, host) = resolve("qwen", "google", std::slice::from_ref(&sc)).unwrap();
         assert_eq!(url, "https://chat.qwen.ai/plugins");
         assert_eq!(host, "chat.qwen.ai");
         // A URL with {q} and no text still falls back to the site root (yt → youtube.com).
@@ -378,7 +378,10 @@ mod tests {
             key: "yt".into(),
             url: "https://www.youtube.com/results?search_query={q}".into(),
         };
-        assert_eq!(resolve("yt", "google", &[yt.clone()]).unwrap().0, "https://www.youtube.com");
+        assert_eq!(
+            resolve("yt", "google", std::slice::from_ref(&yt)).unwrap().0,
+            "https://www.youtube.com"
+        );
         // Typed after the keyword (keyword already consumed) → {q} replaced.
         assert_eq!(
             resolve_shortcut(&yt, "cute cat").unwrap().0,
