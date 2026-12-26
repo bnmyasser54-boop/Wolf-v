@@ -535,7 +535,7 @@ pub struct UiState {
     /// Host whose site icon the bar should show (search engine or matched shortcut site).
     search_bar_icon_host: String,
     /// Latest icon bytes fetched by the background worker: (host, bytes).
-    search_bar_icon_shared: std::sync::Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>,
+    search_bar_icon_shared: SearchIconSlot,
     /// Decoded icon texture for `search_bar_icon_for`.
     search_bar_icon: Option<DecodedArt>,
     search_bar_icon_for: String,
@@ -575,6 +575,9 @@ const ACCENT_PALETTE: [&str; 8] = [
 
 /// Offsets (minutes before the prayer) offered in Settings Studio → Island → Prayer Reminders.
 const PRAYER_REMINDER_PRESETS: [u32; 7] = [120, 60, 30, 15, 10, 5, 0];
+
+/// Icon bytes fetched by the search-bar worker: `(host, image bytes)`.
+type SearchIconSlot = std::sync::Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>;
 
 /// Advances a 2nd-order damped harmonic spring using 4 semi-implicit Euler substeps
 /// for unconditional stability at any refresh rate and organic zero-velocity ease-in.
