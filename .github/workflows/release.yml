@@ -1,16 +1,11 @@
 name: Build Windows x64
 
+# Runs ONLY for release tags (and manual runs) — plain pushes to main are covered by ci.yml
+# (clippy + tests + release build check), so a push no longer starts two Windows builds.
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - 'NOTICE'
   workflow_dispatch:
 
 permissions:
