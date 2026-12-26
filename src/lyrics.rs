@@ -120,6 +120,38 @@ impl TrackLyrics {
 pub const SOURCE_LRCLIB: &str = "lrclib";
 pub const SOURCE_NETEASE: &str = "netease";
 pub const SOURCE_UNISON: &str = "unison";
+/// BetterLyrics public API (lyrics-api.boidu.dev) — word-level TTML, no video id needed.
+pub const SOURCE_BETTERLYRICS: &str = "betterlyrics";
+/// YouLyPlus v2 (lyricsplus.binimum.org) — per-syllable timings in JSON, no video id needed.
+pub const SOURCE_YOULYPLUS: &str = "youlyplus";
+
+/// Every source id the app knows, in the default preference order.
+pub fn all_source_ids() -> Vec<&'static str> {
+    vec![
+        SOURCE_UNISON,
+        SOURCE_LRCLIB,
+        SOURCE_NETEASE,
+        SOURCE_YOULYPLUS,
+        SOURCE_BETTERLYRICS,
+    ]
+}
+
+/// The user's order with unknown ids dropped and any missing source appended at the end, so a
+/// config saved before a new source existed still tries it.
+pub fn effective_source_order(order: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for src in order {
+        if all_source_ids().contains(&src.as_str()) && !out.contains(src) {
+            out.push(src.clone());
+        }
+    }
+    for id in all_source_ids() {
+        if !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
 
 /// What a source has for the current track (for the sources panel).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3219,6 +3251,140 @@ fn fetch_unison_by_video_id(
     (lines, matched_vid, true)
 }
 
+/// Extracts TTML text from a BetterLyrics API body: either raw XML (starts with `<`) or a
+/// JSON envelope `{"ttml": "..."}`.
+fn betterlyrics_ttml(body: &str) -> String {
+    let trimmed = body.trim_start_matches('\u{feff}').trim();
+    if trimmed.starts_with('<') {
+        return trimmed.to_string();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(v) => v
+            .get("ttml")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// BetterLyrics public API (lyrics-api.boidu.dev) — word-level TTML keyed by title/artist.
+fn fetch_betterlyrics_lyrics(
+    http: &mut WinHttpClient,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+) -> Vec<LyricLine> {
+    if title.is_empty() || artist.is_empty() {
+        return Vec::new();
+    }
+    let q = format!(
+        "/getLyrics?s={}&a={}&al={}&d={}",
+        url_encode_component(title),
+        url_encode_component(artist),
+        url_encode_component(album),
+        duration_secs.round().max(0.0) as i64
+    );
+    match http.get("lyrics-api.boidu.dev", &q, "Accept: application/json\r\n") {
+        Ok((200, body)) => {
+            let ttml = betterlyrics_ttml(&body);
+            if ttml.is_empty() {
+                return Vec::new();
+            }
+            parse_ttml_lines(&ttml, (duration_secs >= 15.0).then_some(duration_secs))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Parses a YouLyPlus v2 response (`{ "type": "Word", "lyrics": [{ time, duration, text,
+/// syllabus: [{ time, duration, text }] }] }`) into word-timed lines.
+fn parse_youlyplus_json(body: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(lyrics) = v.get("lyrics").and_then(|l| l.as_array()) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<TimedLine> = Vec::new();
+    for line in lyrics {
+        let Some(time) = line.get("time").and_then(|t| t.as_f64()) else {
+            continue;
+        };
+        let text = line
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() || is_credit_or_notice_line(&text) {
+            continue;
+        }
+        let mut words: Vec<LyricWord> = Vec::new();
+        if let Some(syllables) = line.get("syllabus").and_then(|s| s.as_array()) {
+            for syl in syllables {
+                let (Some(t), Some(txt)) = (
+                    syl.get("time").and_then(|x| x.as_f64()),
+                    syl.get("text").and_then(|x| x.as_str()),
+                ) else {
+                    continue;
+                };
+                if txt.is_empty() {
+                    continue;
+                }
+                let dur = syl.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let start = t / 1000.0;
+                let end = ((t + dur.max(0.0)) / 1000.0).max(start);
+                words.push(LyricWord {
+                    start,
+                    end,
+                    text: txt.to_string(),
+                });
+            }
+        }
+        let end = line
+            .get("duration")
+            .and_then(|d| d.as_f64())
+            .map(|d| (time + d) / 1000.0)
+            .filter(|e| *e > time / 1000.0);
+        entries.push(TimedLine::new(time / 1000.0, end, text, words));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    entries.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    insert_instrumental_breaks(entries, song_secs)
+}
+
+/// YouLyPlus v2 (lyricsplus.binimum.org) — per-syllable timings, keyed by title/artist.
+fn fetch_youlyplus_lyrics(
+    http: &mut WinHttpClient,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+) -> Vec<LyricLine> {
+    if title.is_empty() || artist.is_empty() {
+        return Vec::new();
+    }
+    let q = format!(
+        "/v2/lyrics/get?title={}&artist={}&album={}&duration={}",
+        url_encode_component(title),
+        url_encode_component(artist),
+        url_encode_component(album),
+        duration_secs.round().max(0.0) as i64
+    );
+    match http.get("lyricsplus.binimum.org", &q, "Accept: application/json\r\n") {
+        Ok((200, body)) => parse_youlyplus_json(&body, (duration_secs >= 15.0).then_some(duration_secs)),
+        _ => Vec::new(),
+    }
+}
+
 /// Second-chance lookup for **word-level** lyrics when the primary source was line-only:
 /// Unison community lyrics (TTML spans) by YouTube video id, then NetEase `yrc`.
 /// Returns `Some(lines)` only when the result really carries word timings.
@@ -3239,21 +3405,14 @@ fn fetch_word_synced_lyrics(
     }
 
     // Word-synced sources in the user's preferred order (missing ones are appended).
-    let mut order: Vec<&str> = Vec::new();
-    for src in source_order {
-        if (src == SOURCE_UNISON || src == SOURCE_NETEASE) && !order.contains(&src.as_str()) {
-            order.push(src.as_str());
-        }
-    }
-    for extra in [SOURCE_UNISON, SOURCE_NETEASE] {
-        if !order.contains(&extra) {
-            order.push(extra);
-        }
-    }
+    let order = effective_source_order(source_order);
 
-    for src in order {
+    for src in order.iter().map(String::as_str) {
         if cancelled() {
             return None;
+        }
+        if src == SOURCE_LRCLIB {
+            continue;
         }
         match src {
             SOURCE_UNISON => {
@@ -3309,6 +3468,19 @@ fn fetch_word_synced_lyrics(
                     if has_real_word_timing(&lines) {
                         return Some(lines);
                     }
+                }
+            }
+            SOURCE_YOULYPLUS => {
+                let lines = fetch_youlyplus_lyrics(http, &clean_title, &clean_artist, "", duration_secs);
+                if has_real_word_timing(&lines) {
+                    return Some(lines);
+                }
+            }
+            SOURCE_BETTERLYRICS => {
+                let lines =
+                    fetch_betterlyrics_lyrics(http, &clean_title, &clean_artist, "", duration_secs);
+                if has_real_word_timing(&lines) {
+                    return Some(lines);
                 }
             }
             _ => {}
@@ -3390,6 +3562,30 @@ fn probe_lyrics_sources(
         word_synced: has_real_word_timing(&u_lines),
     });
 
+    // YouLyPlus v2 (per-syllable timings, keyed by title/artist)
+    let yl_lines = if clean_artist.is_empty() {
+        Vec::new()
+    } else {
+        fetch_youlyplus_lyrics(http, &clean_title, &clean_artist, "", duration_secs)
+    };
+    out.push(LyricsSourceStatus {
+        id: SOURCE_YOULYPLUS.to_string(),
+        found: !yl_lines.is_empty(),
+        word_synced: has_real_word_timing(&yl_lines),
+    });
+
+    // BetterLyrics API (word-level TTML, keyed by title/artist)
+    let bl_lines = if clean_artist.is_empty() {
+        Vec::new()
+    } else {
+        fetch_betterlyrics_lyrics(http, &clean_title, &clean_artist, "", duration_secs)
+    };
+    out.push(LyricsSourceStatus {
+        id: SOURCE_BETTERLYRICS.to_string(),
+        found: !bl_lines.is_empty(),
+        word_synced: has_real_word_timing(&bl_lines),
+    });
+
     out
 }
 
@@ -3408,6 +3604,7 @@ fn fetch_synced_lyrics(
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
     let clean_title = truncate_chars(&raw_ct, 160);
     let clean_artist = truncate_chars(&raw_ca, 120);
+    let clean_album_early = truncate_chars(&clean_album_query(raw_album), 120);
 
     if cancelled() {
         return FetchOutcome {
@@ -3420,14 +3617,21 @@ fn fetch_synced_lyrics(
     // 0. Sources the user dragged above LRCLIB in the sources panel are tried first, in their
     //    order. The default order starts with Unison, so a YouTube track with a known videoId
     //    checks Unison's videoId-keyed community lyrics first (exact timestamps for that cut).
-    for src in source_order {
+    let order = effective_source_order(source_order);
+    for src in order.iter().map(String::as_str) {
         if cancelled() {
             break;
         }
         if src == SOURCE_LRCLIB {
             break; // everything from here on runs the normal pipeline (LRCLIB first)
         }
-        let mut lines = match src.as_str() {
+        let mut lines = match src {
+            SOURCE_YOULYPLUS => {
+                fetch_youlyplus_lyrics(http, &clean_title, &clean_artist, &clean_album_early, duration_secs)
+            }
+            SOURCE_BETTERLYRICS => {
+                fetch_betterlyrics_lyrics(http, &clean_title, &clean_artist, &clean_album_early, duration_secs)
+            }
             SOURCE_UNISON => video_id
                 .filter(|v| is_valid_yt_video_id(v))
                 .map(|vid| {
@@ -4094,11 +4298,7 @@ pub fn start_lyrics_service(wake: Arc<dyn Fn() + Send + Sync>) -> LyricsControll
 
 /// Default lyric-source preference order (first = tried first).
 pub fn default_source_order() -> Vec<String> {
-    vec![
-        SOURCE_UNISON.to_string(),
-        SOURCE_LRCLIB.to_string(),
-        SOURCE_NETEASE.to_string(),
-    ]
+    all_source_ids().into_iter().map(str::to_string).collect()
 }
 
 fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsController {
@@ -4667,6 +4867,62 @@ mod tests {
         assert_eq!(sung[1].words.len(), 2);
         assert!((sung[1].words[0].start - 20.0).abs() < 0.01);
         assert!(sung[1].words[1].end > sung[1].words[0].end);
+    }
+
+    #[test]
+    fn youlyplus_json_gives_word_timed_lines() {
+        let body = r#"{"type":"Word","lyrics":[
+            {"time":10000,"duration":3000,"text":"Hello world","syllabus":[
+                {"time":10000,"duration":600,"text":"Hello "},
+                {"time":10600,"duration":1400,"text":"world"}
+            ]},
+            {"time":20000,"duration":2000,"text":"Next line"}
+        ]}"#;
+        let lines = parse_youlyplus_json(body, Some(40.0));
+        let sung: Vec<&LyricLine> = lines.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung.len(), 2);
+        assert!((sung[0].time_secs - 10.0).abs() < 0.01);
+        assert_eq!(sung[0].words.len(), 2);
+        assert_eq!(sung[0].words[0].text, "Hello ");
+        assert!((sung[0].words[0].start - 10.0).abs() < 0.01);
+        assert!((sung[0].words[0].end - 10.6).abs() < 0.01);
+        assert!((sung[0].words[1].end - 12.0).abs() < 0.01);
+        assert!(sung[0].word_synced);
+        // A line without syllabus entries is still a line (words get synthesized).
+        assert!(sung[1].words.len() >= 2);
+        assert!(!sung[1].word_synced);
+        assert!(parse_youlyplus_json("not json", None).is_empty());
+    }
+
+    #[test]
+    fn betterlyrics_body_accepts_raw_ttml_or_a_json_envelope() {
+        let raw = "<tt><body><div><p begin=\"00:01.000\" end=\"00:03.000\">Hi</p></div></body></tt>";
+        assert!(betterlyrics_ttml(raw).starts_with("<tt>"));
+        let json = r#"{"ttml":"<tt><body><p begin=\"1.0\">Hi</p></body></tt>"}"#;
+        assert!(betterlyrics_ttml(json).starts_with("<tt>"));
+        assert!(betterlyrics_ttml("not json").is_empty());
+        // The TTML it hands over is word-timed when the spans are there.
+        let ttml = r#"<tt><body><p begin="1.0" end="3.0"><span begin="1.0" end="1.6">Hello</span><span begin="1.6" end="3.0"> world</span></p></body></tt>"#;
+        let lines = parse_ttml_lines(&betterlyrics_ttml(ttml), Some(30.0));
+        assert!(has_real_word_timing(&lines));
+    }
+
+    #[test]
+    fn effective_source_order_appends_new_sources() {
+        let old = vec!["netease".to_string(), "lrclib".to_string()];
+        let out = effective_source_order(&old);
+        assert_eq!(out[0], "netease");
+        assert_eq!(out[1], "lrclib");
+        // Everything else is appended once, in the default order.
+        for id in all_source_ids() {
+            assert!(out.iter().any(|o| o == id), "missing {id}");
+        }
+        assert_eq!(out.len(), all_source_ids().len());
+        // Unknown ids are dropped.
+        let with_junk = vec!["bogus".to_string(), "unison".to_string()];
+        let out2 = effective_source_order(&with_junk);
+        assert_eq!(out2[0], "unison");
+        assert!(!out2.iter().any(|o| o == "bogus"));
     }
 
     #[test]

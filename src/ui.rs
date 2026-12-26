@@ -1354,14 +1354,15 @@ impl UiState {
                 glow,
             });
         }
-        // At most 3 words animate at once (each costs two transformed text draws per frame).
-        // Older ones are only dropped once they are back at rest, so nothing pops.
-        const MAX_WOBBLE_WORDS: usize = 3;
+        // At most 5 words animate at once (each costs two transformed text draws per frame).
+        // An older word is dropped only once its glow has faded too — dropping it when the
+        // stretch alone ended killed its still-visible glow and read as a flicker.
+        const MAX_WOBBLE_WORDS: usize = 5;
         if out.len() > MAX_WOBBLE_WORDS {
             let cut = out.len() - MAX_WOBBLE_WORDS;
             let mut kept: Vec<KaraokeWordFx<'_>> = Vec::with_capacity(MAX_WOBBLE_WORDS + 1);
             for (i, f) in out.into_iter().enumerate() {
-                if i >= cut || (f.sx - 1.0).abs() > 0.002 {
+                if i >= cut || (f.sx - 1.0).abs() > 0.002 || f.glow > 0.05 {
                     kept.push(f);
                 }
             }
@@ -3314,6 +3315,9 @@ WidgetAction::SelectSearchTab(tab) => {
                 WidgetAction::ToggleLyricsSources => {
                     self.lyrics_sources_open = !self.lyrics_sources_open;
                     if self.lyrics_sources_open {
+                        // A config saved before a new source existed still gets it appended.
+                        self.config.lyrics_source_order =
+                            crate::lyrics::effective_source_order(&self.config.lyrics_source_order);
                         self.lyrics_sources.clear();
                         effects.push(UiEffect::ProbeLyricsSources);
                     }
@@ -4138,7 +4142,7 @@ WidgetAction::SelectSearchTab(tab) => {
 
         let order = self.config.lyrics_source_order.clone();
         let n = order.len().max(1) as f32;
-        let row_h = ((panel.h - 20.0) / n).clamp(18.0, 30.0);
+        let row_h = ((panel.h - 20.0) / n).clamp(14.0, 30.0);
         for (i, id) in order.iter().enumerate() {
             let row = RectF {
                 x: panel.x + 6.0,
@@ -15854,6 +15858,8 @@ fn lyrics_source_name(id: &str) -> &str {
         "lrclib" => "LRCLIB",
         "netease" => "NetEase",
         "unison" => "Unison",
+        "youlyplus" => "YouLyPlus",
+        "betterlyrics" => "BetterLyrics",
         other => other,
     }
 }
@@ -16992,12 +16998,15 @@ fn karaoke_wobble_env(t: f32) -> (f32, f32, f32) {
     };
     const PEAK_T: f32 = 0.125;
     const SETTLE_T: f32 = 0.75;
+    // Stronger than better-lyrics' 1.025 / 0.05em: the default read as too faint.
+    const PEAK_SX: f32 = 1.05;
+    const PEAK_TX_EM: f32 = 0.06;
     let (sx, tx_em) = if t < PEAK_T {
         let k = ease(t / PEAK_T);
-        (1.0 + 0.025 * k, 0.05 * k)
+        (1.0 + (PEAK_SX - 1.0) * k, PEAK_TX_EM * k)
     } else if t < SETTLE_T {
         let k = ease((t - PEAK_T) / (SETTLE_T - PEAK_T));
-        (1.025 - 0.025 * k, 0.05 * (1.0 - k))
+        (PEAK_SX - (PEAK_SX - 1.0) * k, PEAK_TX_EM * (1.0 - k))
     } else {
         (1.0, 0.0)
     };
@@ -17178,35 +17187,31 @@ fn draw_wrapped_block_karaoke(
                 fade,
             );
         } else {
+            // The plain parts of the line are drawn with the WHOLE-line call, clipped to the
+            // gap around each wobbling word — so their glyphs sit exactly where the plain draw
+            // puts them (no sub-pixel jump the moment a word starts or stops wobbling).
             let mut cursor = 0usize;
+            let mut clip_from_x = line_left;
             for (cs, ce, f) in segs {
                 if cs < cursor {
                     continue;
                 }
-                if cs > cursor {
-                    let gap = &line[cursor..cs];
-                    let gx = line_left + r.measure_text_width(&line[..cursor], family, sz, weight);
-                    if gx < lit_x {
-                        let gw = r.measure_text_width(gap, family, sz, weight);
-                        r.draw_text_hgradient(
-                            gap,
-                            gx,
-                            text_y,
-                            gw + 8.0,
-                            text_h,
-                            family,
-                            sz,
-                            weight,
-                            color,
-                            TextAlign::Left,
-                            lit_x,
-                            fade,
-                        );
-                    }
-                }
                 let word = &line[cs..ce];
                 let wx = line_left + r.measure_text_width(&line[..cs], family, sz, weight);
                 let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
+                if wx > clip_from_x + 0.5 && clip_from_x < lit_x {
+                    r.push_rect_clip(
+                        clip_from_x,
+                        text_y - 4.0,
+                        wx - clip_from_x,
+                        text_h + 8.0,
+                    );
+                    r.draw_text_hgradient(
+                        line, draw_x, text_y, box_w, text_h, family, sz, weight, color, align,
+                        lit_x, fade,
+                    );
+                    r.pop_rect_clip();
+                }
                 if wx < lit_x {
                     let pivot_x = wx + word_w * 0.5;
                     let tx = f.tx_em * sz;
@@ -17255,29 +17260,24 @@ fn draw_wrapped_block_karaoke(
                         pivot_x,
                     );
                 }
+                clip_from_x = wx + word_w;
                 cursor = ce;
             }
-            if cursor < line.len() {
-                let suf = &line[cursor..];
-                let sx = line_left + r.measure_text_width(&line[..cursor], family, sz, weight);
-                if sx < lit_x {
-                    let sw = r.measure_text_width(suf, family, sz, weight);
-                    r.draw_text_hgradient(
-                        suf,
-                        sx,
-                        text_y,
-                        sw + 8.0,
-                        text_h,
-                        family,
-                        sz,
-                        weight,
-                        color,
-                        TextAlign::Left,
-                        lit_x,
-                        fade,
-                    );
-                }
+            let line_right = line_left + lw;
+            if clip_from_x < line_right - 0.5 && clip_from_x < lit_x {
+                r.push_rect_clip(
+                    clip_from_x,
+                    text_y - 4.0,
+                    (line_right - clip_from_x) + 4.0,
+                    text_h + 8.0,
+                );
+                r.draw_text_hgradient(
+                    line, draw_x, text_y, box_w, text_h, family, sz, weight, color, align, lit_x,
+                    fade,
+                );
+                r.pop_rect_clip();
             }
+            let _ = cursor;
         }
         let _ = (clip_y, clip_h, crisp);
     }
@@ -18490,10 +18490,10 @@ mod tests {
         assert!((s0 - 1.0).abs() < 0.001);
         assert!(x0.abs() < 0.001);
         assert!(g0.abs() < 0.001);
-        // Peak at 12.5%: scaleX(1.025) + translateX(0.05em).
+        // Peak at 12.5%: scaleX(1.05) + translateX(0.06em).
         let (sp, xp, gp) = karaoke_wobble_env(0.125);
-        assert!((sp - 1.025).abs() < 0.001, "sp = {sp}");
-        assert!((xp - 0.05).abs() < 0.001, "xp = {xp}");
+        assert!((sp - 1.05).abs() < 0.001, "sp = {sp}");
+        assert!((xp - 0.06).abs() < 0.001, "xp = {xp}");
         assert!(gp > 0.5, "gp = {gp}");
         // Settled by 75%: back to rest, and it stays there.
         let (ss, xs, _) = karaoke_wobble_env(0.75);
@@ -18565,8 +18565,8 @@ mod tests {
         ui.karaoke_clock = 10.125;
         let fx = ui.karaoke_wobble_fxs();
         assert_eq!(fx.len(), 1);
-        assert!((fx[0].sx - 1.025).abs() < 0.002, "sx = {}", fx[0].sx);
-        assert!((fx[0].tx_em - 0.05).abs() < 0.002, "tx = {}", fx[0].tx_em);
+        assert!((fx[0].sx - 1.05).abs() < 0.002, "sx = {}", fx[0].sx);
+        assert!((fx[0].tx_em - 0.06).abs() < 0.002, "tx = {}", fx[0].tx_em);
         // 0.6s in: the first word is settling, the second has started — two at once.
         ui.karaoke_clock = 10.6;
         let fx = ui.karaoke_wobble_fxs();
@@ -18691,7 +18691,13 @@ mod tests {
         let mut ui = make_test_ui(AppConfig::default());
         assert_eq!(
             ui.config.lyrics_source_order,
-            vec!["unison".to_string(), "lrclib".to_string(), "netease".to_string()]
+            vec![
+                "unison".to_string(),
+                "lrclib".to_string(),
+                "netease".to_string(),
+                "youlyplus".to_string(),
+                "betterlyrics".to_string()
+            ]
         );
         let fx = click_action(&mut ui, WidgetAction::ToggleLyricsSources);
         assert!(ui.lyrics_sources_open);
@@ -18703,12 +18709,18 @@ mod tests {
             word_synced: true,
         }]);
         assert_eq!(ui.lyrics_sources.len(), 1);
-        // Moving the last source (NetEase) to the top saves the order and re-fetches.
+        // Moving NetEase (index 2) to the top saves the order and re-fetches.
         let mut fx = Vec::new();
         ui.reorder_lyrics_source(2, 0, &mut fx);
         assert_eq!(
             ui.config.lyrics_source_order,
-            vec!["netease".to_string(), "unison".to_string(), "lrclib".to_string()]
+            vec![
+                "netease".to_string(),
+                "unison".to_string(),
+                "lrclib".to_string(),
+                "youlyplus".to_string(),
+                "betterlyrics".to_string()
+            ]
         );
         assert!(fx.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
         assert!(fx.iter().any(|e| matches!(e, UiEffect::ReloadLyrics)));

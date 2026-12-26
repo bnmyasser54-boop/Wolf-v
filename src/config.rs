@@ -205,11 +205,7 @@ impl Default for AppConfig {
             lyrics_expanded_karaoke: true,
             lyrics_karaoke_style: "soft".to_string(),
             lyrics_karaoke_speed: "normal".to_string(),
-            lyrics_source_order: vec![
-                "unison".to_string(),
-                "lrclib".to_string(),
-                "netease".to_string(),
-            ],
+            lyrics_source_order: crate::lyrics::default_source_order(),
             lyrics_offset_secs: 0.0,
             lyrics_bt_offset_secs: 0.22,
             auto_bt_lyrics_offset: true,
