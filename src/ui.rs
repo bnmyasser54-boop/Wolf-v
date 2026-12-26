@@ -1279,8 +1279,9 @@ impl UiState {
     /// The word the sweep is on right now, for the "Pop" karaoke style: its text, its weight
     /// range inside the line and a scale that rises quickly at the word's start and eases back
     /// to 1.0 by its end (driven by the same smoothed sweep progress as the highlight).
-    fn karaoke_pop_fx(&self) -> Option<KaraokeWordFx<'_>> {
-        if self.config.lyrics_karaoke_style != "pop" {
+    fn karaoke_lift_fx(&self) -> Option<KaraokeWordFx<'_>> {
+        // "pop" was the previous name of this style in a saved config.
+        if !matches!(self.config.lyrics_karaoke_style.as_str(), "lift" | "pop") {
             return None;
         }
         let idx = self.lyric_line_idx?;
@@ -1298,23 +1299,26 @@ impl UiState {
         }
         let p = self.karaoke_shown.clamp(0.0, 1.0);
         let mut acc = 0.0f32;
-        for w in &line.words {
+        for (wi, w) in line.words.iter().enumerate() {
             let ww = Self::lyric_word_weight(&w.text);
             let (p0, p1) = (acc / total, (acc + ww) / total);
             acc += ww;
             if p >= p0 && p < p1 {
                 let t = ((p - p0) / (p1 - p0).max(0.0001)).clamp(0.0, 1.0);
-                let k = if t < 0.18 {
-                    t / 0.18
-                } else {
-                    (1.0 - (t - 0.18) / 0.82).max(0.0)
-                };
-                let scale = 1.0 + 0.10 * k * k;
+                let (scale, lift_em, glow) = karaoke_lift_env(t);
+                let text = w.text.trim();
+                let occurrence = line.words[..wi]
+                    .iter()
+                    .filter(|o| o.text.trim() == text)
+                    .count();
                 return Some(KaraokeWordFx {
-                    text: w.text.trim(),
+                    text,
+                    occurrence,
                     p0,
                     p1,
                     scale,
+                    lift_em,
+                    glow,
                 });
             }
         }
@@ -6363,7 +6367,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            let pop_fx = self.karaoke_pop_fx();
+                            let pop_fx = self.karaoke_lift_fx();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
@@ -9800,7 +9804,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 a,
                             );
-                            let pop_fx = self.karaoke_pop_fx();
+                            let pop_fx = self.karaoke_lift_fx();
                             draw_wrapped_block_karaoke(
                                 r,
                                 &self.exp_lyr_cur,
@@ -13008,13 +13012,13 @@ WidgetAction::SelectSearchTab(tab) => {
                         &[
                             (
                                 tr.karaoke_style_soft,
-                                kstyle != "pop",
+                                kstyle != "lift" && kstyle != "pop",
                                 WidgetAction::SetLyricsKaraokeStyle("soft"),
                             ),
                             (
-                                tr.karaoke_style_pop,
-                                kstyle == "pop",
-                                WidgetAction::SetLyricsKaraokeStyle("pop"),
+                                tr.karaoke_style_lift,
+                                kstyle == "lift" || kstyle == "pop",
+                                WidgetAction::SetLyricsKaraokeStyle("lift"),
                             ),
                         ],
                         accent,
@@ -16855,13 +16859,64 @@ fn draw_wrapped_block(
     }
 }
 
-/// The word being sung right now, for the "Pop" karaoke style: its text, its weight range
-/// inside the line and its current scale (1.0 = normal).
+/// The word being sung right now, for the "Lift" karaoke style: its text, which occurrence of
+/// it inside the line, its weight range, and the per-syllable envelope values.
 pub struct KaraokeWordFx<'a> {
     pub text: &'a str,
+    pub occurrence: usize,
     pub p0: f32,
     pub p1: f32,
+    /// Scale: 0.95 → 1.025 (at 70% of the word) → 1.0.
     pub scale: f32,
+    /// Vertical lift in em (negative = up).
+    pub lift_em: f32,
+    /// Glow envelope 0..1 (0 → 1 at 15% → 1 at 60% → 0).
+    pub glow: f32,
+}
+
+/// Per-syllable envelope for the "Lift" style, following the curves used by the
+/// beautiful-lyrics renderer (SyllableVocals): a scale that grows from 0.95 to 1.025 and
+/// settles at 1.0, a small upward drift, and a glow that rises fast, holds, then fades.
+/// `t` runs 0..1 across the word.
+fn karaoke_lift_env(t: f32) -> (f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    let scale = if t < 0.7 {
+        0.95 + (1.025 - 0.95) * (t / 0.7)
+    } else {
+        1.025 - 0.025 * ((t - 0.7) / 0.3)
+    };
+    let y_em = if t < 0.9 {
+        0.01 + (-1.0 / 60.0 - 0.01) * (t / 0.9)
+    } else {
+        (-1.0 / 60.0) * (1.0 - (t - 0.9) / 0.1)
+    };
+    let glow = if t < 0.15 {
+        t / 0.15
+    } else if t < 0.6 {
+        1.0
+    } else {
+        (1.0 - (t - 0.6) / 0.4).max(0.0)
+    };
+    (scale, y_em, glow)
+}
+
+/// Finds the `occurrence`-th copy of `word` inside `line`, as a byte range.
+fn find_word_span(line: &str, word: &str, occurrence: usize) -> Option<(usize, usize)> {
+    if word.is_empty() {
+        return None;
+    }
+    let mut from = 0usize;
+    let mut seen = 0usize;
+    while from < line.len() {
+        let idx = line[from..].find(word)?;
+        let abs = from + idx;
+        if seen == occurrence {
+            return Some((abs, abs + word.len()));
+        }
+        seen += 1;
+        from = abs + word.len();
+    }
+    None
 }
 
 /// Maps a karaoke progress fraction to (wrapped line index, x offset inside the line, line width).
@@ -16939,14 +16994,14 @@ fn draw_wrapped_block_karaoke(
     } else {
         y + (h - line_h * count as f32) * 0.5
     };
-    // Where the "Pop" word sits inside the wrapped block (only when it does not wrap).
-    let pop_word = fx.and_then(|fx| {
-        if fx.scale <= 1.002 || fx.text.is_empty() {
+    // Which wrapped line holds the active word (only when it does not wrap).
+    let lift_line = fx.and_then(|fx| {
+        if fx.text.is_empty() {
             return None;
         }
-        let (li, x0, _) = karaoke_progress_point(block, w, fx.p0);
-        let (li2, x1, _) = karaoke_progress_point(block, w, fx.p1);
-        (li == li2 && x1 > x0 + 0.5).then_some((li, x0, x1))
+        let (li, _, _) = karaoke_progress_point(block, w, fx.p0);
+        let (li2, _, _) = karaoke_progress_point(block, w, fx.p1);
+        (li == li2).then_some(li)
     });
 
     for (i, (line, &raw_lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
@@ -16979,53 +17034,32 @@ fn draw_wrapped_block_karaoke(
         };
         // Soft leading edge: solid up to the sweep point, then fading out over half a line.
         let fade = (line_h * 0.5).max(2.0);
-        r.draw_text_hgradient(
-            line,
-            draw_x,
-            text_y,
-            box_w,
-            text_h,
-            family,
-            sz,
-            weight,
-            color,
-            align,
-            line_left + sub_lit,
-            fade,
-        );
-        // "Pop" style: the word being sung scales up (with a soft bloom behind it), drawn with
-        // the same gradient so only its lit part shows.
-        if let Some((pli, px0, px1)) = pop_word {
-            if pli == i {
-                if let Some(fx) = fx {
-                    let wx = line_left + px0;
-                    let ww = (px1 - px0).max(4.0);
-                    let pivot_x = wx + ww * 0.5;
-                    let pivot_y = text_y + text_h * 0.5;
-                    let lit_x = line_left + sub_lit;
-                    let bloom = Rgba::new(color.r, color.g, color.b, color.a * 0.30);
-                    r.draw_text_hgradient_scaled(
-                        fx.text,
-                        wx,
+        let lit_x = line_left + sub_lit;
+        // "Lift" style: the active word is drawn on its own (never on top of itself) so it can
+        // scale, lift and glow — the rest of the line is drawn as plain prefix / suffix pieces.
+        let mut handled = false;
+        if let Some(f) = fx.filter(|_| lift_line == Some(i)) {
+            if let Some((cs, ce)) = find_word_span(line, f.text, f.occurrence) {
+                let pre = &line[..cs];
+                let word = &line[cs..ce];
+                let suf = &line[ce..];
+                let pre_w = if pre.is_empty() {
+                    0.0
+                } else {
+                    r.measure_text_width(pre, family, sz, weight)
+                };
+                let word_w = r.measure_text_width(word, family, sz, weight).max(1.0);
+                let suf_w = if suf.is_empty() {
+                    0.0
+                } else {
+                    r.measure_text_width(suf, family, sz, weight)
+                };
+                if !pre.is_empty() && line_left < lit_x {
+                    r.draw_text_hgradient(
+                        pre,
+                        line_left,
                         text_y,
-                        ww + 32.0,
-                        text_h,
-                        family,
-                        sz,
-                        weight,
-                        bloom,
-                        TextAlign::Left,
-                        lit_x,
-                        fade,
-                        fx.scale * 1.07,
-                        pivot_x,
-                        pivot_y,
-                    );
-                    r.draw_text_hgradient_scaled(
-                        fx.text,
-                        wx,
-                        text_y,
-                        ww + 32.0,
+                        pre_w + 8.0,
                         text_h,
                         family,
                         sz,
@@ -17034,12 +17068,87 @@ fn draw_wrapped_block_karaoke(
                         TextAlign::Left,
                         lit_x,
                         fade,
-                        fx.scale,
+                    );
+                }
+                let wx = line_left + pre_w;
+                if wx < lit_x {
+                    let dy_px = f.lift_em * sz;
+                    let pivot_x = wx + word_w * 0.5;
+                    let pivot_y = text_y + dy_px + text_h * 0.5;
+                    if f.glow > 0.02 {
+                        let bloom =
+                            Rgba::new(color.r, color.g, color.b, color.a * 0.35 * f.glow);
+                        r.draw_text_hgradient_scaled(
+                            word,
+                            wx,
+                            text_y + dy_px,
+                            word_w + 24.0,
+                            text_h,
+                            family,
+                            sz,
+                            weight,
+                            bloom,
+                            TextAlign::Left,
+                            lit_x,
+                            fade,
+                            f.scale * 1.05,
+                            pivot_x,
+                            pivot_y,
+                        );
+                    }
+                    r.draw_text_hgradient_scaled(
+                        word,
+                        wx,
+                        text_y + dy_px,
+                        word_w + 24.0,
+                        text_h,
+                        family,
+                        sz,
+                        weight,
+                        color,
+                        TextAlign::Left,
+                        lit_x,
+                        fade,
+                        f.scale,
                         pivot_x,
                         pivot_y,
                     );
                 }
+                let sx = wx + word_w;
+                if !suf.is_empty() && sx < lit_x {
+                    r.draw_text_hgradient(
+                        suf,
+                        sx,
+                        text_y,
+                        suf_w + 8.0,
+                        text_h,
+                        family,
+                        sz,
+                        weight,
+                        color,
+                        TextAlign::Left,
+                        lit_x,
+                        fade,
+                    );
+                }
+                handled = true;
             }
+        }
+        if !handled {
+            r.draw_text_hgradient(
+                line,
+                draw_x,
+                text_y,
+                box_w,
+                text_h,
+                family,
+                sz,
+                weight,
+                color,
+                align,
+                lit_x,
+                fade,
+            );
         }
         let _ = (clip_y, clip_h, crisp);
     }
@@ -17439,7 +17548,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 690.0,
         title: |t| t.lyrics_karaoke_style_title,
         subtitle: |t| t.lyrics_karaoke_style_sub,
-        keywords: "karaoke animation style soft pop glow scale word hieu ung tu tung tu",
+        keywords: "karaoke animation style soft lift glow scale word hieu ung tu tung tu",
     },
     SettingsCatalogItem {
         id: "spotify_auth",
@@ -18238,9 +18347,37 @@ mod tests {
     }
 
     #[test]
-    fn karaoke_pop_fx_scales_the_sung_word_and_returns_to_normal() {
+    fn karaoke_lift_envelope_follows_the_syllable_curves() {
+        // Scale: 0.95 → 1.025 (at 70%) → 1.0.
+        let (s0, y0, g0) = karaoke_lift_env(0.0);
+        assert!((s0 - 0.95).abs() < 0.001);
+        assert!((y0 - 0.01).abs() < 0.001);
+        assert!(g0.abs() < 0.001);
+        let (s70, y70, g70) = karaoke_lift_env(0.7);
+        assert!((s70 - 1.025).abs() < 0.001, "s70 = {s70}");
+        // The glow starts fading after 60%: 0.7 → 0.75.
+        assert!((g70 - 0.75).abs() < 0.01, "g70 = {g70}");
+        assert!(y70 < 0.0, "the word lifts upward by 70%: {y70}");
+        let (s100, y100, g100) = karaoke_lift_env(1.0);
+        assert!((s100 - 1.0).abs() < 0.001);
+        assert!(y100.abs() < 0.001);
+        assert!(g100.abs() < 0.001);
+        // Glow peaks by 15% and holds until 60%.
+        assert!(karaoke_lift_env(0.15).2 > 0.99);
+        assert!(karaoke_lift_env(0.45).2 > 0.99);
+        // Monotonic scale up to the 70% peak.
+        let mut prev = 0.0;
+        for i in 0..=70 {
+            let sc = karaoke_lift_env(i as f32 / 100.0).0;
+            assert!(sc >= prev - 0.0001);
+            prev = sc;
+        }
+    }
+
+    #[test]
+    fn karaoke_lift_fx_targets_the_sung_word_with_its_envelope() {
         let cfg = AppConfig {
-            lyrics_karaoke_style: "pop".to_string(),
+            lyrics_karaoke_style: "lift".to_string(),
             ..Default::default()
         };
         let hw = HardwareProfile {
@@ -18273,27 +18410,33 @@ mod tests {
         let w1 = UiState::lyric_word_weight("Hello ");
         let w2 = UiState::lyric_word_weight("world");
         let total = w1 + w2;
-        // Half way up the quick rise (9% of the word).
-        ui.karaoke_shown = w1 * 0.09 / total;
-        let fx = ui.karaoke_pop_fx().expect("pop word");
+        // 70% into the first word → scale peak.
+        ui.karaoke_shown = w1 * 0.7 / total;
+        let fx = ui.karaoke_lift_fx().expect("lift word");
         assert_eq!(fx.text, "Hello");
-        assert!(fx.scale > 1.02 && fx.scale < 1.10, "scale = {}", fx.scale);
-        // Peak at 18% of the word.
-        ui.karaoke_shown = w1 * 0.18 / total;
-        let fx = ui.karaoke_pop_fx().expect("pop word");
-        assert!((fx.scale - 1.10).abs() < 0.005, "scale = {}", fx.scale);
-        // Back to normal by the end of the word.
-        ui.karaoke_shown = w1 * 0.98 / total;
-        let fx = ui.karaoke_pop_fx().expect("pop word");
-        assert!(fx.scale < 1.01, "scale = {}", fx.scale);
-        // Second word gets its own pop.
-        ui.karaoke_shown = (w1 + w2 * 0.18) / total;
-        let fx = ui.karaoke_pop_fx().expect("pop word");
+        assert_eq!(fx.occurrence, 0);
+        assert!((fx.scale - 1.025).abs() < 0.01, "scale = {}", fx.scale);
+        assert!(fx.glow > 0.7, "glow = {}", fx.glow);
+        assert!(fx.lift_em < 0.0);
+        // At the very start of the second word the scale is back down.
+        ui.karaoke_shown = (w1 + w2 * 0.02) / total;
+        let fx = ui.karaoke_lift_fx().expect("lift word");
         assert_eq!(fx.text, "world");
-        assert!((fx.scale - 1.10).abs() < 0.005, "scale = {}", fx.scale);
-        // The soft style has no pop.
+        assert!(fx.scale < 0.98, "scale = {}", fx.scale);
+        // The soft style has no lift effect.
         ui.config.lyrics_karaoke_style = "soft".to_string();
-        assert!(ui.karaoke_pop_fx().is_none());
+        assert!(ui.karaoke_lift_fx().is_none());
+    }
+
+    #[test]
+    fn find_word_span_handles_repeated_words() {
+        let line = "your whispering, your whispering";
+        let (a, b) = find_word_span(line, "your", 0).expect("first");
+        assert_eq!(&line[a..b], "your");
+        let (a2, _) = find_word_span(line, "your", 1).expect("second");
+        assert!(a2 > a);
+        assert!(find_word_span(line, "your", 2).is_none());
+        assert!(find_word_span(line, "", 0).is_none());
     }
 
     #[test]
