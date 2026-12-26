@@ -1265,6 +1265,17 @@ impl UiState {
         self.karaoke_shown.clamp(0.0, 1.0)
     }
 
+    /// Effective 1-line pill transition: word-by-word "karaoke" only applies when the lyrics
+    /// really have word timing — a line-only song falls back to the original line "fade".
+    fn effective_lyrics_transition(&self) -> &str {
+        let t = self.config.lyrics_transition.as_str();
+        if t == "karaoke" && !crate::lyrics::has_real_word_timing(&self.lyrics.lines) {
+            "fade"
+        } else {
+            t
+        }
+    }
+
     /// The word being sung right now: its text, its weight range inside the line (same scale as
     /// the sweep progress) and a pop factor that starts at 1.0 when the word begins and decays.
     fn karaoke_word_fx(&self) -> Option<(String, f32, f32, f32)> {
@@ -1923,17 +1934,21 @@ impl UiState {
                     && self.config.show_media_in_idle
                     && !lyric_mode));
 
+        // The karaoke sweep only runs on word-timed lyrics (line-only songs fall back to fade).
+        let word_timed = crate::lyrics::has_real_word_timing(&self.lyrics.lines);
         let karaoke_active = lyric_mode
             && self.lyric_is_real
             && self.media.is_playing
+            && word_timed
             && self.config.lyrics_idle_lines.clamp(1, 3) == 1
-            && self.config.lyrics_transition == "karaoke";
+            && self.effective_lyrics_transition() == "karaoke";
         // Word-by-word sweep on the active line of the expanded lyrics page.
         let expanded_karaoke_active = self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Media
             && self.has_expanded_lyrics()
             && self.lyric_is_real
             && self.media.is_playing
+            && word_timed
             && self.config.lyrics_expanded_karaoke;
 
         let wavy_active = self.show_now_playing()
@@ -2204,7 +2219,8 @@ impl UiState {
                 }
             } else if (self.is_lyric_pill_active()
                 && self.config.lyrics_idle_lines.clamp(1, 3) == 1
-                && self.config.lyrics_transition == "karaoke")
+                && self.config.lyrics_transition == "karaoke"
+                && crate::lyrics::has_real_word_timing(&self.lyrics.lines))
                 || self.wants_live_spectrum()
             {
                 33_333 // 30Hz silky low-GPU karaoke sweep or live WASAPI spectrum in collapsed pill
@@ -6211,7 +6227,7 @@ WidgetAction::SelectSearchTab(tab) => {
             self.lyric_scroll_px = 0.0;
             let t = self.lyric_anim.clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - t).powi(4);
-            let trans = self.config.lyrics_transition.as_str();
+            let trans = self.effective_lyrics_transition();
             let base_alpha = if self.lyric_is_real { 0.96 } else { 0.72 };
 
             r.push_rect_clip(tx, cy + 3.0 * s, tw, (ch - 6.0 * s).max(1.0));
@@ -9708,7 +9724,8 @@ WidgetAction::SelectSearchTab(tab) => {
                     );
                 }
                 if !self.exp_lyr_cur.lines.is_empty() {
-                    let karaoke_on = self.config.lyrics_expanded_karaoke;
+                    let karaoke_on = self.config.lyrics_expanded_karaoke
+                        && crate::lyrics::has_real_word_timing(&self.lyrics.lines);
                     let a = 0.44 + (0.98 - 0.44) * ease;
                     // In karaoke mode the base line is dimmed (unsung part) and the sweep is
                     // drawn bright on top — otherwise a white highlight on white text is invisible.
@@ -18329,6 +18346,35 @@ mod tests {
         let mut fx = Vec::new();
         ui.reorder_lyrics_source(0, 0, &mut fx);
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn karaoke_transition_falls_back_to_fade_without_word_timing() {
+        let cfg = AppConfig {
+            lyrics_transition: "karaoke".to_string(),
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        // Line-only lyrics (words synthesized from the line span): karaoke → fade.
+        ui.lyrics.lines = crate::lyrics::parse_lrc("[00:10.00]Hello world\n[00:20.00]Next line");
+        assert!(!ui.lyrics.lines[0].word_synced);
+        assert_eq!(ui.effective_lyrics_transition(), "fade");
+        // Real word timing keeps karaoke.
+        ui.lyrics.lines[0].word_synced = true;
+        assert_eq!(ui.effective_lyrics_transition(), "karaoke");
+        // Other transitions are untouched.
+        ui.config.lyrics_transition = "slide".to_string();
+        assert_eq!(ui.effective_lyrics_transition(), "slide");
+        ui.config.lyrics_transition = "fade".to_string();
+        assert_eq!(ui.effective_lyrics_transition(), "fade");
     }
 
     #[test]
