@@ -738,6 +738,7 @@ impl AppConfig {
             WidgetKind::Calendar => self.calendar_expand_mode,
             WidgetKind::Clock => self.clock_expand_mode,
             WidgetKind::AiQuota => self.ai_quota_expand_mode,
+            WidgetKind::SearchBar => self.ai_quota_expand_mode,
             WidgetKind::FileRelay => self.file_relay_expand_mode,
         }
     }

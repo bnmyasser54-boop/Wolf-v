@@ -99,6 +99,7 @@ impl WidgetKind {
         Self::Battery,
         Self::FileRelay,
         Self::Clipboard,
+        Self::SearchBar,
     ];
 
     #[inline]
@@ -2112,6 +2113,8 @@ pub fn measure_widget_width(
                 FileRelayCompactStyle::IconOnly => 24.0,
             }
         }
+        // Not an island widget: the search bar never takes a slot in the widget strip.
+        WidgetKind::SearchBar => 0.0,
     }
 }
 
@@ -3342,6 +3345,7 @@ impl WidgetRenderer {
                 WidgetKind::FileRelay => {
                     self.draw_file_relay_widget(dc, brush, cfg, &snap.file_relay, slot, is_dark, item_alpha);
                 }
+                WidgetKind::SearchBar => {}
             }
         }
 
@@ -3499,6 +3503,7 @@ impl WidgetRenderer {
                     file_relay_layout,
                 );
             }
+            WidgetKind::SearchBar => {}
         }
     }
 
