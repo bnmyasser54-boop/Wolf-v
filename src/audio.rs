@@ -1,1063 +1,1158 @@
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, PWSTR};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Media::Audio::Endpoints::{
-    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+use std::f32::consts::PI;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc,
 };
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::core::{implement, Result, GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+    IAudioClient, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// `DEVPKEY_Device_EnumeratorName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 24) — equals
-/// `"BTHENUM"`, `"BTHHFENUM"`, or `"BTHLE"` for Bluetooth audio endpoints on Windows.
-const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0xA45C_254E_DF1C_4EFD_8020_67D1_46A8_50E0),
-    pid: 24,
-};
+use crate::logger;
 
-/// Context GUID passed on our own SetMasterVolumeLevelScalar/SetMute calls so OnNotify
-/// can skip redundant self-triggered UI refreshes (per Microsoft Learn Core Audio guidance).
-const APP_AUDIO_CTX_GUID: GUID = GUID::from_u128(0x9a4d_2f1c_8e3b_4c7a_9d21_6b5e_3c8a_7f01);
+pub const SPECTRUM_BANDS: usize = 5;
+const FFT_SIZE: usize = 2048;
+const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+// 避免 SMTC 播放/暂停抖动时高频拆建 WASAPI/COM 会话
+const SUSPEND_GRACE: Duration = Duration::from_secs(3);
+const OPEN_RETRY_MIN: Duration = Duration::from_millis(400);
+const OPEN_RETRY_MAX: Duration = Duration::from_secs(5);
+const MAX_PACKETS_PER_TICK: usize = 64;
+const WASAPI_THREAD_STACK_BYTES: usize = 1024 * 1024;
 
-/// Undocumented Windows CoreAudio PolicyConfig COM CLSID & IID for switching default audio output.
-const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870A_F99C_171D_4F9E_AF0D_E63D_F40C_2BC9);
-const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xF867_9F50_850A_41CF_9C72_430F_2902_90C8);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VolumeState {
-    pub level: u32,
-    pub muted: bool,
+/// 仅在音频服务重启或 COM RPC 断线时重建枚举器，避免无设备/独占模式反复拆建
+pub(crate) fn is_audio_service_disconnect(err: &windows::core::Error) -> bool {
+    let code = err.code().0 as u32;
+    code == 0x8889_0010
+        || (code & 0xFFFF_0000) == 0x8001_0000
+        || matches!(code, 0x8007_06BA | 0x8007_06BE | 0x8007_06BF)
 }
 
-impl Default for VolumeState {
-    fn default() -> Self {
-        Self {
-            level: 50,
-            muted: false,
-        }
-    }
+fn next_retry_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(OPEN_RETRY_MAX)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioDevice {
-    pub id: String,
-    pub name: String,
-    pub is_default: bool,
-    pub is_headphone: bool,
-    pub is_bluetooth: bool,
-}
-
-#[repr(C)]
-struct PolicyConfigVtbl {
-    query_interface: *const c_void,
-    add_ref: *const c_void,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    get_mix_format: *const c_void,
-    get_device_format: *const c_void,
-    reset_device_format: *const c_void,
-    set_device_format: *const c_void,
-    get_processing_period: *const c_void,
-    set_processing_period: *const c_void,
-    get_share_mode: *const c_void,
-    set_share_mode: *const c_void,
-    get_property_value: *const c_void,
-    set_property_value: *const c_void,
-    set_default_endpoint: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
-    set_endpoint_visibility: *const c_void,
-}
-
-#[repr(C)]
-struct RawPolicyConfig {
-    vtbl: *const PolicyConfigVtbl,
-}
-
-struct OwnedPolicyConfig(*mut RawPolicyConfig);
-
-impl Drop for OwnedPolicyConfig {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let release = (*(*self.0).vtbl).release;
-                let _ = release(self.0.cast());
-            }
-            self.0 = std::ptr::null_mut();
-        }
-    }
-}
-
-struct CoStrGuard(PWSTR);
-
-impl Drop for CoStrGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                CoTaskMemFree(Some(self.0 .0.cast()));
-            }
-            self.0 = PWSTR::null();
-        }
-    }
-}
-
-fn read_device_id(device: &IMMDevice) -> String {
-    let Ok(pwstr) = (unsafe { device.GetId() }) else {
-        return String::new();
-    };
-    let guard = CoStrGuard(pwstr);
-    unsafe { guard.0.to_string().unwrap_or_default() }
-}
-
-struct ComInitGuard(bool);
-
-impl ComInitGuard {
-    unsafe fn new() -> Self {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComInitGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
-
-fn read_device_props(device: &IMMDevice) -> (String, bool) {
-    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-        return (String::new(), false);
-    };
-    let name = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }
-        .map(|p| p.to_string())
-        .unwrap_or_default();
-    let is_bt = unsafe { store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) }
-        .ok()
-        .is_some_and(|p| p.to_string().to_ascii_uppercase().starts_with("BTH"))
-        || looks_like_bluetooth_name(&name);
-    (name, is_bt)
-}
-
-pub fn looks_like_bluetooth_name(name: &str) -> bool {
-    let l = name.to_lowercase();
-    l.contains("bluetooth")
-        || l.contains("airpods")
-        || l.contains("galaxy buds")
-        || l.contains("hands-free")
-        || l.contains("a2dp")
-        || l.contains("stereo)")
-        || l.contains("wh-1000")
-        || l.contains("wf-1000")
-        || l.contains("qc35")
-        || l.contains("qc45")
-        || l.contains("quietcomfort")
-        || l.contains("beats ")
-        || l.contains("soundcore")
-}
-
-fn looks_like_headphone(name: &str) -> bool {
-    let l = name.to_lowercase();
-    l.contains("headphone")
-        || l.contains("headset")
-        || l.contains("earbud")
-        || l.contains("earphone")
-        || l.contains("airpods")
-        || l.contains("buds")
-        || l.contains("pods")
-        || l.contains("tai nghe")
-        || l.contains("bluetooth")
-        || l.contains("hands-free")
-        || l.contains("wh-")
-        || l.contains("wf-")
-        || l.contains("qc")
-        || l.contains("hyperx")
-        || l.contains("razer")
-        || l.contains("steelseries")
-        || l.contains("logitech g")
-}
-
-/// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
-pub fn list_output_devices() -> Vec<AudioDevice> {
-    unsafe {
-        let _com = ComInitGuard::new();
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return Vec::new();
-        };
-        let default_id = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .ok()
-            .map(|d| read_device_id(&d))
-            .unwrap_or_default();
-        let Ok(collection): Result<IMMDeviceCollection, _> =
-            enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-        else {
-            return Vec::new();
-        };
-        let count = collection.GetCount().unwrap_or(0);
-        let mut devices = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let Ok(dev) = collection.Item(i) else {
-                continue;
-            };
-            let id = read_device_id(&dev);
-            if id.is_empty() {
-                continue;
-            }
-            let (name, is_bluetooth) = read_device_props(&dev);
-            if name.is_empty() {
-                continue;
-            }
-            let is_default = !default_id.is_empty() && id == default_id;
-            let is_headphone = is_bluetooth || looks_like_headphone(&name);
-            devices.push(AudioDevice {
-                id,
-                name,
-                is_default,
-                is_headphone,
-                is_bluetooth,
-            });
-        }
-        // Keep active device easy to spot while preserving stable alphabetical order
-        devices.sort_by(|a, b| {
-            b.is_default
-                .cmp(&a.is_default)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        devices
-    }
-}
-
-/// Switches Windows default audio output device across Console, Multimedia, and Communications roles.
-pub fn set_default_output_device(device_id: &str) -> bool {
-    if device_id.is_empty() || device_id.len() >= 512 || device_id.contains('\0') {
-        return false;
-    }
-    let mut wide_z: Vec<u16> = device_id.encode_utf16().collect();
-    wide_z.push(0);
-
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(unk): Result<IUnknown, _> =
-            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-        else {
-            return false;
-        };
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        let hr = unk.query(&IID_POLICY_CONFIG, &mut raw);
-        if hr.is_err() || raw.is_null() {
-            return false;
-        }
-        let owned = OwnedPolicyConfig(raw.cast());
-        let set_fn = (*(*owned.0).vtbl).set_default_endpoint;
-        let c = set_fn(owned.0.cast(), wide_z.as_ptr(), eConsole.0);
-        let m = set_fn(owned.0.cast(), wide_z.as_ptr(), eMultimedia.0);
-        let cm = set_fn(owned.0.cast(), wide_z.as_ptr(), eCommunications.0);
-        c >= 0 || m >= 0 || cm >= 0
-    }
-}
-
-/// 100% event-driven Core Audio callback: ZERO polling, 0.00% idle CPU, <0.1ms HUD latency!
-#[implement(IAudioEndpointVolumeCallback)]
-struct VolumeCallback {
-    hwnd_raw: isize,
-    msg_id: u32,
-    latest: Arc<Mutex<VolumeState>>,
-}
-
-impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
-    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        if pnotify.is_null() {
-            return Ok(());
-        }
-        let data = unsafe { &*pnotify };
-        let next = VolumeState {
-            level: (data.fMasterVolume * 100.0).round().clamp(0.0, 100.0) as u32,
-            muted: data.bMuted.as_bool(),
-        };
-        let mut changed = false;
-        if let Ok(mut g) = self.latest.lock() {
-            if *g != next {
-                *g = next;
-                changed = true;
-            }
-        }
-        // Skip waking UI for our own slider drags (already updated synchronously)
-        if changed && data.guidEventContext != APP_AUDIO_CTX_GUID {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(self.hwnd_raw as *mut _),
-                    self.msg_id,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Event-driven audio device watcher so plugging/unplugging speakers or headphones rebinds seamlessly
-/// and updates the Audio Output Switcher list with 0% idle CPU.
-#[implement(IMMNotificationClient)]
-struct DeviceChangeClient {
-    rebind_tx: Sender<()>,
-}
-
-impl IMMNotificationClient_Impl for DeviceChangeClient_Impl {
-    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
-        let _ = self.rebind_tx.send(());
-        Ok(())
-    }
-    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
-        let _ = self.rebind_tx.send(());
-        Ok(())
-    }
-    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
-        let _ = self.rebind_tx.send(());
-        Ok(())
-    }
-    fn OnDefaultDeviceChanged(
-        &self,
-        flow: EDataFlow,
-        role: ERole,
-        _id: &PCWSTR,
-    ) -> windows::core::Result<()> {
-        if flow == eRender && (role == eMultimedia || role == eConsole) {
-            let _ = self.rebind_tx.send(());
-        }
-        Ok(())
-    }
-    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
-        Ok(())
-    }
-}
-
-fn with_endpoint<F, R>(f: F) -> Result<R, String>
-where
-    F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
-{
-    unsafe {
-        let _com = ComInitGuard::new();
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| format!("CoCreateInstance failed: {e}"))?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
-        let endpoint: IAudioEndpointVolume = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| format!("Activate IAudioEndpointVolume failed: {e}"))?;
-        f(&endpoint)
-    }
-}
-
-pub fn get_volume() -> Result<VolumeState, String> {
-    with_endpoint(|ep| unsafe {
-        let scalar = ep
-            .GetMasterVolumeLevelScalar()
-            .map_err(|e| e.to_string())?;
-        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
-        Ok(VolumeState {
-            level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
-            muted,
-        })
-    })
-}
-
-pub fn set_volume(level: u32) -> Result<VolumeState, String> {
-    let clamped = level.min(100);
-    with_endpoint(|ep| unsafe {
-        let scalar = (clamped as f32) / 100.0;
-        ep.SetMasterVolumeLevelScalar(scalar, &APP_AUDIO_CTX_GUID)
-            .map_err(|e| e.to_string())?;
-        if clamped > 0 {
-            let _ = ep.SetMute(false, &APP_AUDIO_CTX_GUID);
-        }
-        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
-        Ok(VolumeState {
-            level: clamped,
-            muted,
-        })
-    })
-}
-
-pub fn adjust_volume(delta: i32) -> Result<VolumeState, String> {
-    let current = get_volume()?;
-    let next = (current.level as i32 + delta).clamp(0, 100) as u32;
-    set_volume(next)
-}
-
-pub fn toggle_mute() -> Result<VolumeState, String> {
-    with_endpoint(|ep| unsafe {
-        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
-        ep.SetMute(!muted, &APP_AUDIO_CTX_GUID)
-            .map_err(|e| e.to_string())?;
-        let scalar = ep
-            .GetMasterVolumeLevelScalar()
-            .map_err(|e| e.to_string())?;
-        Ok(VolumeState {
-            level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
-            muted: !muted,
-        })
-    })
-}
-
-/// Starts a 100% event-driven Core Audio volume & device monitor (ZERO periodic polling, 0.00% idle CPU).
-pub fn start_volume_monitor(
-    hwnd_raw: isize,
-    vol_msg_id: u32,
-    devices_msg_id: u32,
-    latest: Arc<Mutex<VolumeState>>,
-    devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("audio-core".to_string())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            else {
-                return;
-            };
-
-            let (rebind_tx, rebind_rx) = std::sync::mpsc::channel::<()>();
-            let dev_client: IMMNotificationClient = DeviceChangeClient { rebind_tx }.into();
-            let _ = enumerator.RegisterEndpointNotificationCallback(&dev_client);
-
-            let vol_cb: IAudioEndpointVolumeCallback = VolumeCallback {
-                hwnd_raw,
-                msg_id: vol_msg_id,
-                latest: latest.clone(),
-            }
-            .into();
-
-            let mut active_ep: Option<IAudioEndpointVolume> = None;
-            let mut is_initial_sync = true;
-
-            loop {
-                // Refresh output device list on startup and whenever devices change
-                let next_devices = list_output_devices();
-                let mut devs_changed = false;
-                if let Ok(mut g) = devices_latest.lock() {
-                    if *g != next_devices {
-                        *g = next_devices;
-                        devs_changed = true;
-                    }
-                }
-                if devs_changed {
-                    let _ = PostMessageW(
-                        HWND(hwnd_raw as *mut _),
-                        devices_msg_id,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-
-                // Explicitly unregister previous callback before replacing endpoint to prevent refcount leaks
-                if let Some(prev) = active_ep.take() {
-                    let _ = prev.UnregisterControlChangeNotify(&vol_cb);
-                }
-
-                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
-                    if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                        if let (Ok(scalar), Ok(muted)) =
-                            (ep.GetMasterVolumeLevelScalar(), ep.GetMute())
-                        {
-                            let next_vol = VolumeState {
-                                level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
-                                muted: muted.as_bool(),
-                            };
-                            let mut vol_changed = false;
-                            if let Ok(mut g) = latest.lock() {
-                                if *g != next_vol {
-                                    *g = next_vol;
-                                    vol_changed = true;
-                                }
-                            }
-                            if vol_changed {
-                                let silent_flag = if is_initial_sync { 1 } else { 0 };
-                                let _ = PostMessageW(
-                                    HWND(hwnd_raw as *mut _),
-                                    vol_msg_id,
-                                    WPARAM(silent_flag),
-                                    LPARAM(0),
-                                );
-                            }
-                            is_initial_sync = false;
-                        }
-                        if ep.RegisterControlChangeNotify(&vol_cb).is_ok() {
-                            active_ep = Some(ep);
-                        }
-                    }
-                }
-
-                // Block completely in kernel (0% CPU!) until audio devices or default output changes
-                if active_ep.is_some() {
-                    if rebind_rx.recv().is_err() {
-                        break;
-                    }
-                    // Coalesce rapid device-change bursts
-                    std::thread::sleep(Duration::from_millis(120));
-                    while rebind_rx.try_recv().is_ok() {}
-                } else {
-                    // No audio device currently connected — check sparsely
-                    let _ = rebind_rx.recv_timeout(Duration::from_secs(5));
-                }
-            }
-
-            if let Some(prev) = active_ep.take() {
-                let _ = prev.UnregisterControlChangeNotify(&vol_cb);
-            }
-            let _ = enumerator.UnregisterEndpointNotificationCallback(&dev_client);
-        }
-    });
-}
-
-/// Lock-free real-time 5-band WASAPI Loopback audio spectrum + beat detector.
-/// Completely parks its worker thread (`0.00%` CPU, `IAudioClient` stopped & dropped) whenever
-/// `set_active(false)` is called (paused, classic visualizer, or hidden).
 pub struct AudioSpectrum {
-    bands: Arc<[AtomicU32; 6]>, // [b0..b4, beat_energy] as f32::to_bits()
+    bands: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     active: Arc<AtomicBool>,
-    wake_tx: Sender<()>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::Thread>,
 }
 
 impl AudioSpectrum {
     pub fn start() -> Self {
         let bands = Arc::new([
-            AtomicU32::new(0),
-            AtomicU32::new(0),
-            AtomicU32::new(0),
-            AtomicU32::new(0),
-            AtomicU32::new(0),
-            AtomicU32::new(0),
+            AtomicU32::new(0.0f32.to_bits()),
+            AtomicU32::new(0.0f32.to_bits()),
+            AtomicU32::new(0.0f32.to_bits()),
+            AtomicU32::new(0.0f32.to_bits()),
+            AtomicU32::new(0.0f32.to_bits()),
         ]);
         let active = Arc::new(AtomicBool::new(false));
-        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let b_clone = Arc::clone(&bands);
+        let a_clone = Arc::clone(&active);
+        let s_clone = Arc::clone(&stop);
 
-        let bands_bg = bands.clone();
-        let active_bg = active.clone();
-        let _ = std::thread::Builder::new()
-            .name("audio-fft".to_string())
-            .stack_size(256 * 1024)
-            .spawn(move || run_wasapi_loopback_fft(bands_bg, active_bg, wake_rx));
+        let worker = thread::Builder::new()
+            .name("wacisland-wasapi".into())
+            .stack_size(WASAPI_THREAD_STACK_BYTES)
+            .spawn(move || {
+                wasapi_worker(b_clone, a_clone, s_clone);
+            })
+            .ok()
+            .map(|handle| handle.thread().clone());
 
         Self {
             bands,
             active,
-            wake_tx,
+            stop,
+            worker,
         }
     }
 
-    pub fn set_active(&self, want: bool) {
-        let prev = self.active.swap(want, Ordering::Relaxed);
-        if prev != want {
-            if !want {
-                for slot in self.bands.iter() {
-                    slot.store(0.0f32.to_bits(), Ordering::Relaxed);
+    pub fn set_active(&self, enabled: bool) {
+        let prev = self.active.swap(enabled, Ordering::Release);
+        if prev != enabled {
+            if let Some(worker) = &self.worker {
+                worker.unpark();
+            }
+            if !enabled {
+                for b in self.bands.iter() {
+                    b.store(0.0f32.to_bits(), Ordering::Relaxed);
                 }
             }
-            let _ = self.wake_tx.send(());
         }
     }
 
-    /// Reads `(5 frequency bands in 0..=1, beat_energy in 0..=1)` with zero locks/allocations.
-    pub fn read(&self) -> ([f32; 5], f32) {
-        let mut out = [0.0f32; 5];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = f32::from_bits(self.bands[i].load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        }
-        let beat = f32::from_bits(self.bands[5].load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        (out, beat)
+    #[inline]
+    pub fn levels(&self) -> [f32; SPECTRUM_BANDS] {
+        [
+            f32::from_bits(self.bands[0].load(Ordering::Relaxed)),
+            f32::from_bits(self.bands[1].load(Ordering::Relaxed)),
+            f32::from_bits(self.bands[2].load(Ordering::Relaxed)),
+            f32::from_bits(self.bands[3].load(Ordering::Relaxed)),
+            f32::from_bits(self.bands[4].load(Ordering::Relaxed)),
+        ]
     }
 }
 
-struct FftTables {
-    hann: [f32; 64],
-    // Packed twiddles for stages len=2,4,8,16,32,64: total 1+2+4+8+16+32 = 63 entries
-    sin_t: [f32; 63],
-    cos_t: [f32; 63],
+impl Drop for AudioSpectrum {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
+    }
 }
 
-fn fft_tables() -> &'static FftTables {
-    static TABLES: std::sync::OnceLock<FftTables> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut hann = [0.0f32; 64];
-        for (i, slot) in hann.iter_mut().enumerate() {
-            *slot = 0.5 * (1.0 - ((2.0 * std::f32::consts::PI * i as f32) / 63.0).cos());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputSwitchResult {
+    pub device_name: String,
+    pub device_count: usize,
+    pub switched: bool,
+}
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID =
+    GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID =
+    GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+#[repr(C)]
+struct IPolicyConfigVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    _slots_3_to_12: [usize; 10],
+    set_default_endpoint: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        PCWSTR,
+        ERole,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct RawPolicyConfig {
+    vtbl: *const IPolicyConfigVtbl,
+}
+
+fn with_com_initialized<T>(f: impl FnOnce() -> T) -> T {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+    let out = f();
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
         }
-        let mut sin_t = [0.0f32; 63];
-        let mut cos_t = [0.0f32; 63];
-        let mut off = 0usize;
-        let mut len = 2usize;
-        while len <= 64 {
-            let half = len / 2;
-            let angle = -2.0 * std::f32::consts::PI / len as f32;
-            for k in 0..half {
-                let (s, c) = (angle * k as f32).sin_cos();
-                sin_t[off + k] = s;
-                cos_t[off + k] = c;
+    }
+    out
+}
+
+pub fn list_active_audio_outputs() -> Vec<AudioOutputDevice> {
+    with_com_initialized(|| unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|dev| {
+                let pw = dev.GetId().ok()?;
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s
+            })
+            .unwrap_or_default();
+
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let id = match dev.GetId() {
+                Ok(pw) => {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                    s
+                }
+                Err(_) => continue,
+            };
+            if id.is_empty() {
+                continue;
             }
-            off += half;
-            len <<= 1;
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| {
+                    let mut prop = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
+                    let text = prop.to_string();
+                    let _ = PropVariantClear(&mut prop);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                })
+                .unwrap_or_else(|| format!("Audio {}", i + 1));
+            let is_default = !default_id.is_empty() && id.eq_ignore_ascii_case(&default_id);
+            out.push(AudioOutputDevice {
+                id,
+                name,
+                is_default,
+            });
         }
-        FftTables { hann, sin_t, cos_t }
+        out
     })
 }
 
-/// Zero-allocation 64-point Radix-2 Cooley-Tukey FFT producing 5 perceptual frequency bands + beat energy.
-fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
-    let tbl = fft_tables();
-    let mut re = [0.0f32; 64];
-    let mut im = [0.0f32; 64];
-
-    for (i, &s) in samples.iter().enumerate() {
-        let rev = (i as u8).reverse_bits() >> 2;
-        re[rev as usize] = s * tbl.hann[i];
+pub fn set_default_audio_output(device_id: &str) -> bool {
+    if device_id.is_empty() {
+        return false;
     }
-
-    let mut off = 0usize;
-    let mut len = 2usize;
-    while len <= 64 {
-        let half = len / 2;
-        for start in (0..64).step_by(len) {
-            for k in 0..half {
-                let sin_t = tbl.sin_t[off + k];
-                let cos_t = tbl.cos_t[off + k];
-                let u_re = re[start + k];
-                let u_im = im[start + k];
-                let v_re = re[start + k + half] * cos_t - im[start + k + half] * sin_t;
-                let v_im = re[start + k + half] * sin_t + im[start + k + half] * cos_t;
-                re[start + k] = u_re + v_re;
-                im[start + k] = u_im + v_im;
-                re[start + k + half] = u_re - v_re;
-                im[start + k + half] = u_im - v_im;
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    with_com_initialized(|| unsafe {
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            None,
+            CLSCTX_ALL,
+        )
+        .and_then(|unk: windows::core::IUnknown| {
+            use windows::core::Interface;
+            let qhr = (unk.vtable().QueryInterface)(
+                unk.as_raw(),
+                &IID_IPOLICY_CONFIG,
+                &mut raw,
+            );
+            qhr.ok()
+        });
+        if hr.is_err() || raw.is_null() {
+            return false;
+        }
+        let cfg = &*(raw as *const RawPolicyConfig);
+        let vtbl = &*cfg.vtbl;
+        let mut ok = true;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            if (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), role).is_err() {
+                ok = false;
             }
         }
-        off += half;
-        len <<= 1;
-    }
-
-    let mag = |bin: usize| -> f32 { (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() / 10.0 };
-    // Pink-noise spectral tilt compensation (+3 dB/oct + boxcar roll-off compensation)
-    // so mid, vocal & treble bands dance at the same expressive height as bass!
-    let raw = [
-        (mag(1) + mag(2)) * 0.55,
-        (mag(3) + mag(4) + mag(5)) / 3.0 * 1.9,
-        (mag(6) + mag(7) + mag(8) + mag(9) + mag(10)) / 5.0 * 3.4,
-        (mag(11) + mag(12) + mag(14) + mag(16) + mag(18)) / 5.0 * 5.2,
-        (mag(20) + mag(22) + mag(25) + mag(28) + mag(30)) / 5.0 * 7.2,
-    ];
-    let mut bands = [0.0f32; 5];
-    for (i, &v) in raw.iter().enumerate() {
-        bands[i] = ((v * 3.6).ln_1p() / 1.15).clamp(0.0, 1.0);
-    }
-    let beat = (bands[0] * 0.58 + bands[1] * 0.42).clamp(0.0, 1.0);
-    (bands, beat)
+        (vtbl.release)(raw);
+        ok
+    })
 }
 
-fn run_wasapi_loopback_fft(
-    bands_out: Arc<[AtomicU32; 6]>,
-    active: Arc<AtomicBool>,
-    wake_rx: mpsc::Receiver<()>,
-) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+pub fn cycle_default_audio_output() -> Option<AudioOutputSwitchResult> {
+    let devices = list_active_audio_outputs();
+    if devices.is_empty() {
+        return None;
+    }
+    if devices.len() == 1 {
+        return Some(AudioOutputSwitchResult {
+            device_name: devices[0].name.clone(),
+            device_count: 1,
+            switched: false,
+        });
+    }
+    let cur_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
+    let next = &devices[(cur_idx + 1) % devices.len()];
+    let ok = set_default_audio_output(&next.id);
+    if ok {
+        logger::info(
+            "AUDIO",
+            &format!(
+                "Switched default output -> {} ({}/{})",
+                next.name,
+                ((cur_idx + 1) % devices.len()) + 1,
+                devices.len()
+            ),
+        );
+    } else {
+        logger::warn(
+            "AUDIO",
+            &format!("Failed to switch default output -> {}", next.name),
+        );
+    }
+    Some(AudioOutputSwitchResult {
+        device_name: next.name.clone(),
+        device_count: devices.len(),
+        switched: ok,
+    })
+}
+
+#[implement(IMMNotificationClient)]
+struct DefaultOutputNotification {
+    changed: Arc<AtomicBool>,
+    worker: thread::Thread,
+}
+
+impl IMMNotificationClient_Impl for DefaultOutputNotification_Impl {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eConsole {
+            self.changed.store(true, Ordering::Release);
+            self.worker.unpark();
+        }
+        Ok(())
     }
 
-    let mut smooth = [0.0f32; 5];
-    let mut band_peak = [0.22f32; 5];
-    let mut smooth_beat = 0.0f32;
-    let mut agc_peak = 0.12f32;
-    let mut ring = [0.0f32; 64];
-    let mut ring_idx: usize = 0;
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        Ok(())
+    }
 
-    loop {
-        if !active.load(Ordering::Relaxed) {
-            smooth = [0.0; 5];
-            band_peak = [0.22; 5];
-            smooth_beat = 0.0;
-            agc_peak = 0.12;
-            for slot in bands_out.iter() {
-                slot.store(0.0f32.to_bits(), Ordering::Relaxed);
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct ComGuard;
+
+impl ComGuard {
+    fn init_mta() -> Option<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .is_ok()
+            .then_some(Self)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+struct EndpointNotifications {
+    enumerator: IMMDeviceEnumerator,
+    callback: IMMNotificationClient,
+}
+
+impl EndpointNotifications {
+    fn register(enumerator: &IMMDeviceEnumerator, changed: Arc<AtomicBool>) -> Result<Self> {
+        let callback = DefaultOutputNotification {
+            changed,
+            worker: thread::current(),
+        }
+        .into();
+        unsafe {
+            enumerator.RegisterEndpointNotificationCallback(&callback)?;
+            Ok(Self {
+                enumerator: enumerator.clone(),
+                callback,
+            })
+        }
+    }
+}
+
+impl Drop for EndpointNotifications {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.callback);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleFmt {
+    F32,
+    I16,
+    I32,
+}
+
+enum OpenError {
+    ServiceLost,
+    UnsupportedFormat {
+        tag: u16,
+        bits: u16,
+        channels: u16,
+        block_align: u16,
+    },
+    Unavailable,
+}
+
+struct CaptureSession {
+    // 子服务必须先于父对象 IAudioClient 释放，保证 COM 销毁顺序安全
+    capture: IAudioCaptureClient,
+    client: IAudioClient,
+    channels: usize,
+    sample_rate: u32,
+    block_align: usize,
+    fmt: SampleFmt,
+}
+
+impl CaptureSession {
+    fn open(enumerator: &IMMDeviceEnumerator) -> std::result::Result<Self, OpenError> {
+        let map_err = |err: windows::core::Error| {
+            if is_audio_service_disconnect(&err) {
+                OpenError::ServiceLost
+            } else {
+                OpenError::Unavailable
             }
-            if wake_rx.recv().is_err() {
-                break;
+        };
+        unsafe {
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(map_err)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(map_err)?;
+            let fmt_ptr = client.GetMixFormat().map_err(map_err)?;
+            if fmt_ptr.is_null() {
+                return Err(OpenError::Unavailable);
             }
-            while wake_rx.try_recv().is_ok() {}
+            let wf: WAVEFORMATEX = *fmt_ptr;
+            let Some(fmt) = detect_sample_fmt(fmt_ptr, &wf) else {
+                let tag = wf.wFormatTag;
+                let bits = wf.wBitsPerSample;
+                let channels = wf.nChannels;
+                let block_align = wf.nBlockAlign;
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                return Err(OpenError::UnsupportedFormat {
+                    tag,
+                    bits,
+                    channels,
+                    block_align,
+                });
+            };
+            let channels = wf.nChannels as usize;
+            let sample_rate = wf.nSamplesPerSec.max(8000);
+            let block_align = wf.nBlockAlign as usize;
+
+            let init_res = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                250_000,
+                0,
+                fmt_ptr,
+                None,
+            );
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+            init_res.map_err(map_err)?;
+
+            let capture: IAudioCaptureClient = client.GetService().map_err(map_err)?;
+            client.Start().map_err(map_err)?;
+
+            logger::info(
+                "AUDIO",
+                &format!(
+                    "WASAPI loopback started: {} Hz, {} ch, fmt={}",
+                    sample_rate,
+                    channels,
+                    match fmt {
+                        SampleFmt::F32 => "f32",
+                        SampleFmt::I16 => "i16",
+                        SampleFmt::I32 => "i32",
+                    }
+                ),
+            );
+
+            Ok(Self {
+                capture,
+                client,
+                channels,
+                sample_rate,
+                block_align,
+                fmt,
+            })
+        }
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            let _ = self.client.Reset();
+        }
+    }
+}
+
+fn should_suspend_session(idle_since: Option<Instant>, now: Instant) -> bool {
+    idle_since.is_some_and(|since| now.saturating_duration_since(since) >= SUSPEND_GRACE)
+}
+
+unsafe fn drain_pending_packets(capture: &IAudioCaptureClient) {
+    for _ in 0..32 {
+        let Ok(packet_frames) = capture.GetNextPacketSize() else {
+            break;
+        };
+        if packet_frames == 0 {
+            break;
+        }
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut num_frames: u32 = 0;
+        let mut flags: u32 = 0;
+        if capture
+            .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            .is_err()
+        {
+            break;
+        }
+        if capture.ReleaseBuffer(num_frames).is_err() {
+            break;
+        }
+    }
+}
+
+unsafe fn detect_sample_fmt(ptr: *const WAVEFORMATEX, wf: &WAVEFORMATEX) -> Option<SampleFmt> {
+    let channels = wf.nChannels as usize;
+    let block_align = wf.nBlockAlign as usize;
+    if channels == 0 {
+        return None;
+    }
+    let fits_32 = wf.wBitsPerSample == 32 && block_align >= channels.saturating_mul(4);
+    let fits_16 = wf.wBitsPerSample == 16 && block_align >= channels.saturating_mul(2);
+    match wf.wFormatTag {
+        WAVE_FORMAT_IEEE_FLOAT => fits_32.then_some(SampleFmt::F32),
+        WAVE_FORMAT_PCM => {
+            if fits_16 {
+                Some(SampleFmt::I16)
+            } else if fits_32 {
+                Some(SampleFmt::I32)
+            } else {
+                None
+            }
+        }
+        WAVE_FORMAT_EXTENSIBLE if wf.cbSize >= 22 => {
+            let sub = std::ptr::read_unaligned((ptr as *const u8).add(24) as *const GUID);
+            if sub == SUBTYPE_IEEE_FLOAT {
+                fits_32.then_some(SampleFmt::F32)
+            } else if sub == SUBTYPE_PCM {
+                if fits_16 {
+                    Some(SampleFmt::I16)
+                } else if fits_32 {
+                    Some(SampleFmt::I32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn wasapi_worker(
+    bands_out: Arc<[AtomicU32; SPECTRUM_BANDS]>,
+    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
+    logger::ensure_thread_stack_guarantee();
+    // _com_guard 必须声明在所有 COM 句柄之前，保证逆序 drop 时最后才 CoUninitialize
+    let Some(_com_guard) = ComGuard::init_mta() else {
+        return;
+    };
+
+    let mut hann = vec![0.0f32; FFT_SIZE];
+    for (i, w) in hann.iter_mut().enumerate() {
+        *w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
+    }
+    let twiddles: Vec<_> = (0..FFT_SIZE / 2)
+        .map(|i| (-2.0 * PI * i as f32 / FFT_SIZE as f32).sin_cos())
+        .collect();
+    let mut ring = vec![0.0f32; FFT_SIZE];
+    let mut ring_pos = 0usize;
+    let mut re = vec![0.0f32; FFT_SIZE];
+    let mut im = vec![0.0f32; FFT_SIZE];
+    let mut smooth = [0.0f32; SPECTRUM_BANDS];
+    let mut peak_agc = 0.18f32;
+
+    let mut enumerator: Option<IMMDeviceEnumerator> = None;
+    let mut notifications: Option<EndpointNotifications> = None;
+    let mut session: Option<CaptureSession> = None;
+    let output_changed = Arc::new(AtomicBool::new(false));
+    let mut next_registration = Instant::now();
+    let mut idle_since: Option<Instant> = None;
+    let mut retry_delay = OPEN_RETRY_MIN;
+    let mut warned_unsupported = false;
+
+    while !stop.load(Ordering::Acquire) {
+        if !active.load(Ordering::Acquire) {
+            for band in bands_out.iter() {
+                band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+            if session.is_some() {
+                let now = Instant::now();
+                let since = *idle_since.get_or_insert(now);
+                if output_changed.swap(false, Ordering::AcqRel)
+                    || should_suspend_session(Some(since), now)
+                {
+                    session = None;
+                    idle_since = None;
+                    logger::info("AUDIO", "WASAPI loopback suspended (idle/paused)");
+                } else {
+                    let remain = SUSPEND_GRACE.saturating_sub(now.saturating_duration_since(since));
+                    if !active.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                        thread::park_timeout(remain.min(Duration::from_millis(250)));
+                    }
+                    continue;
+                }
+            }
+            if !active.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                thread::park();
+            }
             continue;
         }
 
-        let stream = unsafe { open_loopback_capture() };
-        let Some((client, capture, channels, bits_per_sample, is_float, active_dev_id)) = stream
-        else {
-            let _ = wake_rx.recv_timeout(Duration::from_millis(1200));
-            continue;
-        };
+        if enumerator.is_none() {
+            enumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+            if enumerator.is_none() {
+                let wait = retry_delay;
+                retry_delay = next_retry_delay(retry_delay);
+                thread::park_timeout(wait);
+                continue;
+            }
+        }
 
-        let mut dev_check_ticks: u32 = 0;
-        while active.load(Ordering::Relaxed) {
-            dev_check_ticks = dev_check_ticks.wrapping_add(1);
-            if dev_check_ticks.is_multiple_of(80) {
-                let cur_id = default_render_device_id();
-                if cur_id != active_dev_id {
+        if notifications.is_none() && Instant::now() >= next_registration {
+            if let Some(ref enum_ref) = enumerator {
+                match EndpointNotifications::register(enum_ref, Arc::clone(&output_changed)) {
+                    Ok(subscription) => {
+                        notifications = Some(subscription);
+                        output_changed.store(true, Ordering::Release);
+                    }
+                    Err(err) => {
+                        logger::warn(
+                            "AUDIO",
+                            &format!("WASAPI device notifications unavailable: {err}"),
+                        );
+                        if is_audio_service_disconnect(&err) {
+                            enumerator = None;
+                        }
+                        next_registration = Instant::now() + Duration::from_secs(5);
+                    }
+                }
+            }
+        }
+
+        if output_changed.swap(false, Ordering::AcqRel) {
+            retry_delay = OPEN_RETRY_MIN;
+            warned_unsupported = false;
+            if session.take().is_some() {
+                idle_since = None;
+                logger::info("AUDIO", "Default audio output changed; reopening WASAPI loopback");
+            }
+        }
+
+        if idle_since.take().is_some() {
+            if let Some(ref cap) = session {
+                unsafe {
+                    drain_pending_packets(&cap.capture);
+                }
+                ring.fill(0.0);
+                ring_pos = 0;
+                smooth = [0.0; SPECTRUM_BANDS];
+                peak_agc = 0.18;
+            }
+        }
+
+        if session.is_none() {
+            for band in bands_out.iter() {
+                band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+            let open_res = match enumerator.as_ref() {
+                Some(enum_ref) => CaptureSession::open(enum_ref),
+                None => Err(OpenError::ServiceLost),
+            };
+            match open_res {
+                Ok(cap) => {
+                    session = Some(cap);
+                    retry_delay = OPEN_RETRY_MIN;
+                    warned_unsupported = false;
+                }
+                Err(err) => {
+                    match err {
+                        OpenError::ServiceLost => {
+                            notifications = None;
+                            enumerator = None;
+                        }
+                        OpenError::UnsupportedFormat {
+                            tag,
+                            bits,
+                            channels,
+                            block_align,
+                        } => {
+                            if !warned_unsupported {
+                                warned_unsupported = true;
+                                logger::warn(
+                                    "AUDIO",
+                                    &format!(
+                                        "Unsupported WASAPI mix format (tag=0x{:04X}, bits={}, ch={}, align={}); spectrum paused until device change",
+                                        tag, bits, channels, block_align
+                                    ),
+                                );
+                            }
+                        }
+                        OpenError::Unavailable => {}
+                    }
+                    let wait = retry_delay;
+                    retry_delay = next_retry_delay(retry_delay);
+                    thread::park_timeout(wait);
+                    continue;
+                }
+            }
+            ring.fill(0.0);
+            ring_pos = 0;
+            smooth = [0.0; SPECTRUM_BANDS];
+            peak_agc = 0.18;
+        }
+
+        let mut device_lost = false;
+        let mut service_lost = false;
+        let mut got_audio = false;
+
+        if let Some(ref cap) = session {
+            for _ in 0..MAX_PACKETS_PER_TICK {
+                let packet_frames = match unsafe { cap.capture.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(err) => {
+                        device_lost = true;
+                        service_lost = is_audio_service_disconnect(&err);
+                        break;
+                    }
+                };
+                if packet_frames == 0 {
+                    break;
+                }
+
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+                if let Err(err) = unsafe {
+                    cap.capture
+                        .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                } {
+                    device_lost = true;
+                    service_lost = is_audio_service_disconnect(&err);
+                    break;
+                }
+
+                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                let frames = num_frames as usize;
+
+                if frames == 0 {
+                    // 空包仍需 ReleaseBuffer(0) 配对
+                } else if is_silent || data_ptr.is_null() {
+                    for _ in 0..frames.min(FFT_SIZE) {
+                        ring[ring_pos] = 0.0;
+                        ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                    }
+                } else {
+                    got_audio = true;
+                    let ch = cap.channels;
+                    let stride = cap.block_align;
+                    match cap.fmt {
+                        SampleFmt::F32 => {
+                            for f in 0..frames {
+                                let frame_ptr = unsafe { data_ptr.add(f * stride) };
+                                let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const f32) };
+                                let mono = if ch >= 2 {
+                                    let r = unsafe {
+                                        std::ptr::read_unaligned(frame_ptr.add(4) as *const f32)
+                                    };
+                                    0.5 * (l + r)
+                                } else {
+                                    l
+                                };
+                                ring[ring_pos] = if mono.is_finite() {
+                                    mono.clamp(-4.0, 4.0)
+                                } else {
+                                    0.0
+                                };
+                                ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                            }
+                        }
+                        SampleFmt::I16 => {
+                            for f in 0..frames {
+                                let frame_ptr = unsafe { data_ptr.add(f * stride) };
+                                let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const i16) }
+                                    as f32;
+                                let mono = if ch >= 2 {
+                                    let r = unsafe {
+                                        std::ptr::read_unaligned(frame_ptr.add(2) as *const i16)
+                                    } as f32;
+                                    0.5 * (l + r) / 32768.0
+                                } else {
+                                    l / 32768.0
+                                };
+                                ring[ring_pos] = mono;
+                                ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                            }
+                        }
+                        SampleFmt::I32 => {
+                            const SCALE_I32: f32 = 1.0 / 2_147_483_648.0;
+                            for f in 0..frames {
+                                let frame_ptr = unsafe { data_ptr.add(f * stride) };
+                                let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const i32) }
+                                    as f32;
+                                let mono = if ch >= 2 {
+                                    let r = unsafe {
+                                        std::ptr::read_unaligned(frame_ptr.add(4) as *const i32)
+                                    } as f32;
+                                    0.5 * (l + r) * SCALE_I32
+                                } else {
+                                    l * SCALE_I32
+                                };
+                                ring[ring_pos] = mono;
+                                ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                            }
+                        }
+                    }
+                }
+
+                if let Err(err) = unsafe { cap.capture.ReleaseBuffer(num_frames) } {
+                    device_lost = true;
+                    service_lost = is_audio_service_disconnect(&err);
                     break;
                 }
             }
 
-            let mut got_audio = false;
-            unsafe {
-                while let Ok(pkt_frames) = capture.GetNextPacketSize() {
-                    if pkt_frames == 0 {
-                        break;
+            if !device_lost {
+                if got_audio {
+                    let mut dc_sum = 0.0f32;
+                    for &s in ring.iter() {
+                        dc_sum += s;
                     }
-                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                    let mut num_frames: u32 = 0;
-                    let mut flags: u32 = 0;
-                    if capture
-                        .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                        .is_err()
-                    {
-                        break;
+                    let dc_mean = dc_sum / (FFT_SIZE as f32);
+
+                    for i in 0..FFT_SIZE {
+                        let idx = (ring_pos + i) & (FFT_SIZE - 1);
+                        re[i] = (ring[idx] - dc_mean) * hann[i];
+                        im[i] = 0.0;
                     }
-                    let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                        || data_ptr.is_null();
-                    let ch = channels.max(1) as usize;
-                    if !silent && num_frames > 0 {
-                        got_audio = true;
-                        // Anti-aliased 4-sample boxcar decimation (~48kHz -> ~12kHz) so bass & vocals
-                        // map cleanly into our 64-pt FFT bins without high-frequency aliasing jitter!
-                        let step = 4usize;
-                        let n = num_frames as usize;
-                        let mut f = 0usize;
-                        while f < n {
-                            let end = (f + step).min(n);
-                            let mut blk = 0.0f32;
-                            for k in f..end {
-                                let sample = if is_float && bits_per_sample == 32 {
-                                    let p = data_ptr.add(k * ch * 4) as *const f32;
-                                    let mut acc = 0.0f32;
-                                    for c in 0..ch.min(2) {
-                                        let v = *p.add(c);
-                                        if v.is_finite() {
-                                            acc += v;
-                                        }
-                                    }
-                                    acc / (ch.min(2) as f32)
-                                } else if !is_float && bits_per_sample == 32 {
-                                    let p = data_ptr.add(k * ch * 4) as *const i32;
-                                    let mut acc = 0.0f32;
-                                    for c in 0..ch.min(2) {
-                                        acc += (*p.add(c) as f32) / 2_147_483_648.0;
-                                    }
-                                    acc / (ch.min(2) as f32)
-                                } else if !is_float && bits_per_sample == 24 {
-                                    let p = data_ptr.add(k * ch * 3);
-                                    let mut acc = 0.0f32;
-                                    for c in 0..ch.min(2) {
-                                        let b = p.add(c * 3);
-                                        let raw = ((*b as i32)
-                                            | ((*b.add(1) as i32) << 8)
-                                            | ((*b.add(2) as i8 as i32) << 16))
-                                            as f32;
-                                        acc += raw / 8_388_608.0;
-                                    }
-                                    acc / (ch.min(2) as f32)
-                                } else if bits_per_sample == 16 {
-                                    let p = data_ptr.add(k * ch * 2) as *const i16;
-                                    let mut acc = 0.0f32;
-                                    for c in 0..ch.min(2) {
-                                        acc += (*p.add(c) as f32) / 32768.0;
-                                    }
-                                    acc / (ch.min(2) as f32)
-                                } else {
-                                    0.0
-                                };
-                                blk += sample;
+                    fft_radix2(&mut re, &mut im, &twiddles);
+
+                    let bin_hz = (cap.sample_rate as f32) / (FFT_SIZE as f32);
+                    let ranges: [(f32, f32, f32); SPECTRUM_BANDS] = [
+                        (20.0, 90.0, 0.52),     // 0: Sub-bass & Kick (leftmost)
+                        (90.0, 260.0, 0.88),    // 1: Bass & Low-mid
+                        (260.0, 850.0, 1.38),   // 2: Mid & Vocals
+                        (850.0, 2800.0, 2.05),  // 3: High-mid & Presence
+                        (2800.0, 11000.0, 3.10), // 4: Treble & Air (rightmost)
+                    ];
+
+                    let mut raw_bands = [0.0f32; SPECTRUM_BANDS];
+                    let mut frame_max = 0.0f32;
+                    let inv_norm = 1.0 / (FFT_SIZE as f32 * 0.25);
+                    for (bi, &(f0, f1, gain)) in ranges.iter().enumerate() {
+                        let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+                        let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+                        let count = (b1 - b0) as f32;
+                        let mut sum_sq = 0.0f32;
+                        let mut peak = 0.0f32;
+                        for k in b0..b1 {
+                            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_norm;
+                            sum_sq += mag * mag;
+                            if mag > peak {
+                                peak = mag;
                             }
-                            ring[ring_idx] = blk / ((end - f) as f32);
-                            ring_idx = (ring_idx + 1) & 63;
-                            f = end;
+                        }
+                        let rms = (sum_sq / count).sqrt();
+                        let energy = rms * 0.65 + peak * 0.35;
+                        let val = (energy * gain).powf(0.62);
+                        let safe_val = if val.is_finite() { val } else { 0.0 };
+                        raw_bands[bi] = safe_val;
+                        if safe_val > frame_max {
+                            frame_max = safe_val;
                         }
                     }
-                    let _ = capture.ReleaseBuffer(num_frames);
-                }
-            }
 
-            if got_audio {
-                // Automatic Gain Control (AGC) so quiet Windows volume (10-30%) & soft acoustic tracks
-                // animate with the exact same expressive dynamic range as loud tracks!
-                let mut frame_peak = 0.0f32;
-                for &s in &ring {
-                    let a = s.abs();
-                    if a > frame_peak {
-                        frame_peak = a;
+                    if !peak_agc.is_finite() {
+                        peak_agc = 0.18;
                     }
-                }
-                if frame_peak > agc_peak {
-                    agc_peak += (frame_peak - agc_peak) * 0.25;
-                } else {
-                    agc_peak = (agc_peak * 0.992).max(0.035);
-                }
-                let gain = if frame_peak > 0.0008 {
-                    (0.55 / agc_peak.max(0.035)).clamp(1.0, 14.0)
-                } else {
-                    1.0
-                };
-                let mut norm_ring = [0.0f32; 64];
-                for (i, slot) in norm_ring.iter_mut().enumerate() {
-                    *slot = (ring[(ring_idx + i) & 63] * gain).clamp(-1.0, 1.0);
-                }
-                let (raw_bands, raw_beat) = compute_5band_spectrum(&norm_ring);
-                for i in 0..5 {
-                    // Per-band auto-leveling so bass, vocals, and treble all bounce with full dynamic range!
-                    if raw_bands[i] > band_peak[i] {
-                        band_peak[i] += (raw_bands[i] - band_peak[i]) * 0.22;
+                    if frame_max > peak_agc {
+                        peak_agc = peak_agc * 0.62 + frame_max * 0.38;
                     } else {
-                        band_peak[i] = (band_peak[i] * 0.994).max(0.14);
+                        peak_agc = (peak_agc * 0.992).max(0.06);
                     }
-                    let target = (raw_bands[i] / band_peak[i]).powf(0.78).clamp(0.0, 1.0);
-                    smooth[i] = if target > smooth[i] {
-                        smooth[i] + (target - smooth[i]) * 0.46
-                    } else {
-                        smooth[i] + (target - smooth[i]) * 0.18
-                    };
-                    bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
-                }
-                smooth_beat = if raw_beat > smooth_beat {
-                    smooth_beat + (raw_beat - smooth_beat) * 0.42
+
+                    for i in 0..SPECTRUM_BANDS {
+                        let ratio = raw_bands[i] / peak_agc;
+                        let norm = if ratio.is_finite() {
+                            ratio.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        if !smooth[i].is_finite() {
+                            smooth[i] = 0.0;
+                        }
+                        if norm > smooth[i] {
+                            smooth[i] = smooth[i] * 0.36 + norm * 0.64;
+                        } else {
+                            smooth[i] = smooth[i] * 0.78 + norm * 0.22;
+                        }
+                        bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
+                    }
                 } else {
-                    smooth_beat + (raw_beat - smooth_beat) * 0.16
-                };
-                bands_out[5].store(smooth_beat.to_bits(), Ordering::Relaxed);
-            } else {
-                for i in 0..5 {
-                    smooth[i] *= 0.86;
-                    bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
-                }
-                smooth_beat *= 0.86;
-                bands_out[5].store(smooth_beat.to_bits(), Ordering::Relaxed);
-            }
-
-            match wake_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(()) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    unsafe {
-                        let _ = client.Stop();
+                    for i in 0..SPECTRUM_BANDS {
+                        smooth[i] = if smooth[i].is_finite() {
+                            smooth[i] * 0.80
+                        } else {
+                            0.0
+                        };
+                        if smooth[i] < 0.01 {
+                            smooth[i] = 0.0;
+                        }
+                        bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                     }
-                    return;
                 }
             }
         }
 
-        unsafe {
-            let _ = client.Stop();
+        if device_lost {
+            logger::warn("AUDIO", "WASAPI audio endpoint invalidated; reopening...");
+            session = None;
+            if service_lost {
+                notifications = None;
+                enumerator = None;
+            }
+            for band in bands_out.iter() {
+                band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+            thread::park_timeout(Duration::from_millis(250));
+        } else {
+            thread::park_timeout(Duration::from_millis(16));
         }
     }
+
+    drop(session);
+    drop(notifications);
+    drop(enumerator);
 }
 
-fn default_render_device_id() -> String {
-    unsafe {
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return String::new();
-        };
-        enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .ok()
-            .map(|d| read_device_id(&d))
-            .unwrap_or_default()
-    }
-}
-
-unsafe fn open_loopback_capture(
-) -> Option<(IAudioClient, IAudioCaptureClient, u16, u16, bool, String)> {
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eMultimedia)
-        .ok()?;
-    let dev_id = read_device_id(&device);
-    let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
-    let mix_ptr: *mut WAVEFORMATEX = client.GetMixFormat().ok()?;
-    if mix_ptr.is_null() {
-        return None;
-    }
-    let fmt = *mix_ptr;
-    let channels = fmt.nChannels;
-    let bits = fmt.wBitsPerSample;
-    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
-        GUID::from_u128(0x0000_0003_0000_0010_8000_00AA_0038_9B71);
-    let is_float = if fmt.wFormatTag == 3 {
-        true
-    } else if fmt.wFormatTag == 0xFFFE && fmt.cbSize >= 22 {
-        // WAVEFORMATEXTENSIBLE::SubFormat sits at byte offset 24 (18B WAVEFORMATEX + 2B Samples + 4B ChannelMask)
-        let subformat = std::ptr::read_unaligned((mix_ptr as *const u8).add(24) as *const GUID);
-        subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-    } else {
-        false
-    };
-
-    let init_res = client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK,
-        300_000,
-        0,
-        mix_ptr,
-        None,
-    );
-    CoTaskMemFree(Some(mix_ptr.cast()));
-    init_res.ok()?;
-
-    let capture: IAudioCaptureClient = client.GetService().ok()?;
-    client.Start().ok()?;
-    Some((client, capture, channels, bits, is_float, dev_id))
-}
-
-static FOCUS_CHIME_PLAYING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Synthesizes a 4.6-second 16-bit mono 22,050 Hz PCM WAV chime (3 warm bell strikes at 0s, 1.5s, 3.0s).
-pub fn build_focus_chime_wav() -> Vec<u8> {
-    const SAMPLE_RATE: u32 = 22_050;
-    const TOTAL_SAMPLES: usize = (SAMPLE_RATE as usize * 46) / 10; // 4.6s
-    const STRIKES: [f32; 3] = [0.0, 1.5, 3.0];
-    const HARMONICS: [(f32, f32); 4] = [
-        (523.25, 0.45), // C5
-        (659.25, 0.28), // E5
-        (783.99, 0.17), // G5
-        (1046.50, 0.10), // C6
-    ];
-
-    let data_bytes = (TOTAL_SAMPLES * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
-    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_bytes.to_le_bytes());
-
-    for i in 0..TOTAL_SAMPLES {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let mut acc = 0.0f32;
-        for &start in &STRIKES {
-            let local = t - start;
-            if (0.0..1.65).contains(&local) {
-                let attack = (local / 0.012).min(1.0);
-                let decay = (-local * 2.6).exp();
-                let env = attack * decay;
-                let mut tone = 0.0f32;
-                for &(freq, weight) in &HARMONICS {
-                    tone += (2.0 * std::f32::consts::PI * freq * local).sin() * weight;
-                }
-                acc += tone * env;
-            }
+fn fft_radix2(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
         }
-        let sample = (acc * 0.34 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        wav.extend_from_slice(&sample.to_le_bytes());
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
     }
-    wav
-}
 
-/// Plays the ~4.6-second focus completion bell chime asynchronously via WinMM without blocking UI.
-pub fn play_focus_complete_chime() {
-    if FOCUS_CHIME_PLAYING
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return;
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let stride = n / len;
+
+        let mut i = 0usize;
+        while i < n {
+            for k in 0..half {
+                let (wi, wr) = twiddles[k * stride];
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+            }
+            i += len;
+        }
+        len <<= 1;
     }
-    let _ = std::thread::Builder::new()
-        .name("focus-chime".to_string())
-        .stack_size(256 * 1024)
-        .spawn(|| {
-            #[link(name = "winmm")]
-            extern "system" {
-                fn PlaySoundW(psz_sound: *const u8, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
-            }
-            const SND_SYNC: u32 = 0x0000;
-            const SND_MEMORY: u32 = 0x0004;
-            const SND_NODEFAULT: u32 = 0x0002;
-            let wav = build_focus_chime_wav();
-            unsafe {
-                let _ = PlaySoundW(
-                    wav.as_ptr(),
-                    std::ptr::null_mut(),
-                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
-                );
-            }
-            FOCUS_CHIME_PLAYING.store(false, std::sync::atomic::Ordering::Release);
-        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Media::Audio::{eCapture, eCommunications};
 
     #[test]
-    fn fft_5band_detects_sine_wave_and_silence() {
-        let silence = [0.0f32; 64];
-        let (sb, sbeat) = compute_5band_spectrum(&silence);
-        assert!(sb.iter().all(|&v| v == 0.0));
-        assert_eq!(sbeat, 0.0);
-
-        let mut bass = [0.0f32; 64];
-        for (i, s) in bass.iter_mut().enumerate() {
-            *s = (2.0 * std::f32::consts::PI * 2.0 * i as f32 / 64.0).sin();
+    fn only_default_playback_changes_request_reopen() {
+        let changed = Arc::new(AtomicBool::new(false));
+        let callback: IMMNotificationClient = DefaultOutputNotification {
+            changed: Arc::clone(&changed),
+            worker: thread::current(),
         }
-        let (bb, bbeat) = compute_5band_spectrum(&bass);
-        assert!(bb[0] > 0.35, "bass band should light up: {bb:?}");
-        assert!(bbeat > 0.25, "beat energy should react to bass: {bbeat}");
-        assert!(bb[0] > bb[4], "bass should dominate treble: {bb:?}");
+        .into();
+
+        unsafe {
+            callback
+                .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
+                .unwrap();
+            callback
+                .OnDefaultDeviceChanged(eRender, eCommunications, PCWSTR::null())
+                .unwrap();
+            assert!(!changed.load(Ordering::Acquire));
+
+            callback
+                .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
+                .unwrap();
+            assert!(changed.swap(false, Ordering::AcqRel));
+        }
     }
 
     #[test]
-    fn bluetooth_name_heuristic_detects_wireless_headsets() {
-        assert!(looks_like_bluetooth_name("AirPods Pro (Stereo)"));
-        assert!(looks_like_bluetooth_name("Sony WH-1000XM5 Bluetooth"));
-        assert!(!looks_like_bluetooth_name("Speakers (Realtek(R) Audio)"));
+    fn precomputed_twiddles_keep_frequency_bins_in_place() {
+        let mut real = std::array::from_fn::<_, 8, _>(|i| (2.0 * PI * i as f32 / 8.0).cos());
+        let mut imaginary = [0.0; 8];
+        let twiddles = std::array::from_fn::<_, 4, _>(|i| (-2.0 * PI * i as f32 / 8.0).sin_cos());
+        fft_radix2(&mut real, &mut imaginary, &twiddles);
+
+        for (i, &value) in real.iter().enumerate() {
+            let expected = if i == 1 || i == 7 { 4.0 } else { 0.0 };
+            assert!((value - expected).abs() < 0.0001, "bin {i}: {value}");
+            assert!(imaginary[i].abs() < 0.0001, "bin {i}: {}", imaginary[i]);
+        }
     }
 
     #[test]
-    fn focus_chime_wav_has_valid_header_and_duration() {
-        let wav = build_focus_chime_wav();
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..16], b"WAVEfmt ");
-        assert_eq!(&wav[36..40], b"data");
-        assert!(wav.len() > 44 + 22_050 * 2 * 4);
+    fn suspend_grace_debounces_brief_pauses_and_suspends_after_deadline() {
+        let start = Instant::now();
+        assert!(!should_suspend_session(None, start));
+        assert!(!should_suspend_session(
+            Some(start),
+            start + SUSPEND_GRACE - Duration::from_millis(1)
+        ));
+        assert!(should_suspend_session(Some(start), start + SUSPEND_GRACE));
+    }
+
+    #[test]
+    fn detect_sample_fmt_validates_extensible_guid_and_rejects_malformed() {
+        #[repr(C, packed)]
+        struct WaveExt {
+            wf: WAVEFORMATEX,
+            valid_bits: u16,
+            channel_mask: u32,
+            sub_format: GUID,
+        }
+        let make_wf = |tag, channels, bits, align, cb| WAVEFORMATEX {
+            wFormatTag: tag,
+            nChannels: channels,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 48_000 * u32::from(align),
+            nBlockAlign: align,
+            wBitsPerSample: bits,
+            cbSize: cb,
+        };
+
+        let pcm32_ext = WaveExt {
+            wf: make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 22),
+            valid_bits: 24,
+            channel_mask: 3,
+            sub_format: SUBTYPE_PCM,
+        };
+        let f32_ext = WaveExt {
+            wf: make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 22),
+            valid_bits: 32,
+            channel_mask: 3,
+            sub_format: SUBTYPE_IEEE_FLOAT,
+        };
+        let short_ext = make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 18);
+        let zero_ch = make_wf(WAVE_FORMAT_IEEE_FLOAT, 0, 32, 8, 0);
+        let unknown_guid = WaveExt {
+            wf: make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 22),
+            valid_bits: 32,
+            channel_mask: 3,
+            sub_format: GUID::from_u128(0xdeadbeef_0000_0010_8000_00aa00389b71),
+        };
+
+        unsafe {
+            let wf = pcm32_ext.wf;
+            assert_eq!(detect_sample_fmt(&pcm32_ext as *const _ as *const WAVEFORMATEX, &wf), Some(SampleFmt::I32));
+            let wf = f32_ext.wf;
+            assert_eq!(detect_sample_fmt(&f32_ext as *const _ as *const WAVEFORMATEX, &wf), Some(SampleFmt::F32));
+            assert_eq!(detect_sample_fmt(&short_ext, &short_ext), None);
+            assert_eq!(detect_sample_fmt(&zero_ch, &zero_ch), None);
+            let wf = unknown_guid.wf;
+            assert_eq!(detect_sample_fmt(&unknown_guid as *const _ as *const WAVEFORMATEX, &wf), None);
+        }
+
+        assert!(is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8889_0010u32 as i32))));
+        assert!(is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_06BAu32 as i32))));
+        assert!(!is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0490u32 as i32))));
+        assert_eq!(next_retry_delay(OPEN_RETRY_MIN), Duration::from_millis(800));
+        assert_eq!(next_retry_delay(OPEN_RETRY_MAX), OPEN_RETRY_MAX);
+    }
+
+    #[test]
+    fn enumerates_active_audio_outputs_safely() {
+        let devices = list_active_audio_outputs();
+        for d in &devices {
+            assert!(!d.id.is_empty());
+            assert!(!d.name.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "temporarily cycles system default audio output and restores it"]
+    fn live_cycle_and_restore_default_audio_output() {
+        let before = list_active_audio_outputs();
+        println!("ACTIVE_OUTPUTS ({}):", before.len());
+        for (i, d) in before.iter().enumerate() {
+            println!("  [{}] default={} name={}", i, d.is_default, d.name);
+        }
+        let Some(orig) = before.iter().find(|d| d.is_default).cloned() else {
+            println!("No default playback device found on host.");
+            return;
+        };
+        if before.len() < 2 {
+            println!("Only 1 active output device; skipping switch mutation.");
+            return;
+        }
+        let res = cycle_default_audio_output().expect("cycle should return result");
+        assert!(res.switched, "IPolicyConfig::SetDefaultEndpoint must succeed");
+        let after = list_active_audio_outputs();
+        let now_def = after.iter().find(|d| d.is_default).expect("default after switch");
+        println!("SWITCHED_TO: {} (was {})", now_def.name, orig.name);
+        assert_ne!(now_def.id, orig.id, "default device ID must change after cycle");
+
+        // Restore original default device
+        assert!(set_default_audio_output(&orig.id), "must restore original default device");
+        let restored = list_active_audio_outputs();
+        let rest_def = restored.iter().find(|d| d.is_default).expect("default after restore");
+        println!("RESTORED_TO: {}", rest_def.name);
+        assert_eq!(rest_def.id, orig.id);
     }
 }
