@@ -109,6 +109,7 @@ pub enum SettingsTab {
     WidgetClock = 11,
     WidgetAiQuota = 12,
     WidgetFileRelay = 13,
+    Search = 14,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -139,6 +140,8 @@ pub enum DropdownKind {
     IdleTimeStyle,
     ToastSound,
     ToastVolume,
+    SearchBarStyle,
+    SearchEngine,
     IslandPosition,
     TargetMonitor,
     SmtcSession,
@@ -210,6 +213,8 @@ impl DropdownKind {
                 "仅时间 XX:XX:XX",
             ],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
+            Self::SearchBarStyle => &["胶囊", "横条", "宽条"],
+            Self::SearchEngine => &["Google", "Bing", "DuckDuckGo"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
             Self::TargetMonitor => &["跟随主显示器"],
@@ -359,6 +364,16 @@ impl DropdownKind {
                 IdleTimeStyle::MonthDayWeek => 5,
                 IdleTimeStyle::TimeOnly => 6,
                 IdleTimeStyle::TimeSecondsOnly => 7,
+            },
+            Self::SearchBarStyle => match cfg.search_bar_style {
+                crate::config::SearchBarStyle::Pill => 0,
+                crate::config::SearchBarStyle::Bar => 1,
+                crate::config::SearchBarStyle::Wide => 2,
+            },
+            Self::SearchEngine => match cfg.search_engine {
+                crate::config::SearchEngine::Google => 0,
+                crate::config::SearchEngine::Bing => 1,
+                crate::config::SearchEngine::DuckDuckGo => 2,
             },
             Self::ToastSound => match cfg.toast_sound {
                 ToastSound::Telegram => 0,
@@ -620,6 +635,30 @@ impl DropdownKind {
                 };
                 if cfg.side_idle_content != v {
                     cfg.side_idle_content = v;
+                    return true;
+                }
+            }
+            Self::SearchBarStyle => {
+                let v = match idx {
+                    0 => crate::config::SearchBarStyle::Pill,
+                    1 => crate::config::SearchBarStyle::Bar,
+                    2 => crate::config::SearchBarStyle::Wide,
+                    _ => return false,
+                };
+                if cfg.search_bar_style != v {
+                    cfg.search_bar_style = v;
+                    return true;
+                }
+            }
+            Self::SearchEngine => {
+                let v = match idx {
+                    0 => crate::config::SearchEngine::Google,
+                    1 => crate::config::SearchEngine::Bing,
+                    2 => crate::config::SearchEngine::DuckDuckGo,
+                    _ => return false,
+                };
+                if cfg.search_engine != v {
+                    cfg.search_engine = v;
                     return true;
                 }
             }
@@ -1008,6 +1047,10 @@ pub enum ResetField {
     MousePassthrough,
     HotkeyToggleVisible,
     HotkeyToggleExpand,
+    SearchBarEnabled,
+    SearchBarStyle,
+    SearchBarOffset,
+    SearchEngine,
     GameModeProcesses,
     WidgetExpandEnabled,
     TargetMonitor,
@@ -1081,6 +1124,10 @@ impl ResetField {
             Self::ToastCometBorder => {
                 !cfg.performance_mode && cfg.toast_comet_border != def.toast_comet_border
             }
+            Self::SearchBarEnabled => cfg.search_bar_enabled != def.search_bar_enabled,
+            Self::SearchBarStyle => cfg.search_bar_style != def.search_bar_style,
+            Self::SearchBarOffset => (cfg.search_bar_x_offset - def.search_bar_x_offset).abs() > 0.01,
+            Self::SearchEngine => cfg.search_engine != def.search_engine,
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
@@ -1294,6 +1341,10 @@ impl ResetField {
                     cfg.toast_comet_border = def.toast_comet_border;
                 }
             }
+            Self::SearchBarEnabled => cfg.search_bar_enabled = def.search_bar_enabled,
+            Self::SearchBarStyle => cfg.search_bar_style = def.search_bar_style,
+            Self::SearchBarOffset => cfg.search_bar_x_offset = def.search_bar_x_offset,
+            Self::SearchEngine => cfg.search_engine = def.search_engine,
             Self::ToastSound => cfg.toast_sound = def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
@@ -1544,6 +1595,8 @@ pub enum ControlId {
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
+    ToggleSearchBar,
+    SliderSearchOffset,
     BtnHotkeyToggleVisible,
     BtnHotkeyToggleExpand,
     ToggleWidgetExpand,
@@ -2687,6 +2740,14 @@ impl SettingsWindow {
                 );
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleSearchBar => {
+                cfg.search_bar_enabled = !cfg.search_bar_enabled;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Search bar -> {}", cfg.search_bar_enabled),
+                );
+                SettingsAction::ConfigChanged
+            }
             ControlId::TogglePerformanceMode => {
                 cfg.performance_mode = !cfg.performance_mode;
 
@@ -2704,6 +2765,7 @@ impl SettingsWindow {
             | ControlId::SliderLiquidGlassRefraction
             | ControlId::SliderLiquidGlassMagnify
             | ControlId::SliderTopOffset
+            | ControlId::SliderSearchOffset
             | ControlId::SliderExpandedWidth
             | ControlId::SliderStiffness
             | ControlId::SliderBounce
@@ -3541,7 +3603,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控", SettingsTab::WidgetFileRelay => "文件中转站" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控", SettingsTab::WidgetFileRelay => "文件中转站", SettingsTab::Search => "搜索栏" };
             draw_text_s(&self.dc, &format!("{} · {}", crate::i18n::tr(page), crate::i18n::tr(desc)), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -3803,6 +3865,7 @@ impl SettingsWindow {
                 (SettingsTab::Appearance, IconKind::Palette, "外观与材质"),
                 (SettingsTab::Media, IconKind::Music, "媒体与待机"),
                 (SettingsTab::Layout, IconKind::Layout, "布局与交互"),
+                (SettingsTab::Search, IconKind::Search, "搜索栏"),
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             self.render_search_box(theme);
@@ -3944,6 +4007,11 @@ impl SettingsWindow {
                 }
                 SettingsTab::WidgetFileRelay => {
                     self.render_file_relay_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::Search => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_search_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -5238,6 +5306,120 @@ impl SettingsWindow {
         }
 
         self.draw_scrollbar_thumb(view_top, view_h, content_total_h, theme);
+    }
+
+    fn render_search_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
+        draw_text_s(
+            &self.dc, "搜索栏", &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
+        );
+
+        let row_h = 48.0;
+        let view_top = 52.0;
+        let card1_h = row_h * 2.0;
+        let card2_h = row_h * 2.0;
+
+        let clip_rect = D2D_RECT_F {
+            left: cx - 6.0,
+            top: view_top,
+            right: SETTINGS_W_DIP,
+            bottom: SETTINGS_H_DIP,
+        };
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let push_zone_clipped = |zones: &mut Vec<HitZone>, id: ControlId, rect: Rect| {
+            let top = rect.y.max(view_top);
+            let bottom = (rect.y + rect.h).min(SETTINGS_H_DIP);
+            if bottom > top + 1.0 {
+                zones.push(HitZone {
+                    id,
+                    rect: Rect {
+                        x: rect.x,
+                        y: top,
+                        w: rect.w,
+                        h: bottom - top,
+                    },
+                });
+            }
+        };
+
+        let card1 = Rect { x: cx, y: view_top + 4.0 - self.scroll_y, w: cw, h: card1_h };
+        draw_card(&self.dc, card1, theme);
+
+        let r0 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r0, IconKind::Search,
+            "启用搜索栏",
+            "按热键在屏幕顶部打开搜索栏（默认 Ctrl+Space）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let tg = Rect {
+            x: r0.x + r0.w - 78.0,
+            y: r0.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleSearchBar, tg);
+        draw_toggle(
+            &self.dc,
+            tg,
+            cfg.search_bar_enabled,
+            self.hovered == Some(ControlId::ToggleSearchBar),
+            theme,
+        );
+        self.push_reset_btn_clipped(r0, ResetField::SearchBarEnabled, cfg, theme, view_top);
+
+        let r1 = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
+        self.draw_dropdown_row(
+            r1, IconKind::Layout, "外观", "搜索栏的宽度样式：胶囊 / 横条 / 宽条",
+            DropdownKind::SearchBarStyle,
+            DropdownKind::SearchBarStyle.options()[DropdownKind::SearchBarStyle.selected_index(cfg)],
+            Some(ResetField::SearchBarStyle),
+            Some((view_top, SETTINGS_H_DIP)),
+            cfg,
+            theme,
+        );
+
+        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: card2_h };
+        draw_card(&self.dc, card2, theme);
+
+        let r2 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
+        self.draw_dropdown_row(
+            r2, IconKind::Search, "搜索引擎", "回车后在哪个搜索引擎打开",
+            DropdownKind::SearchEngine,
+            DropdownKind::SearchEngine.options()[DropdownKind::SearchEngine.selected_index(cfg)],
+            Some(ResetField::SearchEngine),
+            Some((view_top, SETTINGS_H_DIP)),
+            cfg,
+            theme,
+        );
+
+        let r3 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r3, IconKind::Pointer,
+            "水平位置", "左右移动搜索栏（0 = 屏幕居中）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
+        );
+        let s2 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
+        push_zone_clipped(&mut self.zones, ControlId::SliderSearchOffset, s2);
+        draw_slider(
+            &self.dc,
+            s2,
+            (cfg.search_bar_x_offset + 600.0) / 1200.0,
+            &format!("{:.0} px", cfg.search_bar_x_offset),
+            self.hovered == Some(ControlId::SliderSearchOffset),
+            self.dragging_slider == Some(ControlId::SliderSearchOffset),
+            theme,
+            &self.fmt_badge,
+        );
+        self.push_reset_btn_clipped(r3, ResetField::SearchBarOffset, cfg, theme, view_top);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
@@ -9156,6 +9338,13 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
                 }
             } else if (cfg.top_offset - v).abs() > 0.1 {
                 cfg.top_offset = v;
+                return true;
+            }
+        }
+        ControlId::SliderSearchOffset => {
+            let v = (r * 1200.0 - 600.0).round();
+            if (cfg.search_bar_x_offset - v).abs() > 0.5 {
+                cfg.search_bar_x_offset = v;
                 return true;
             }
         }

@@ -16,6 +16,7 @@ mod logger;
 mod lyrics;
 mod physics;
 mod power;
+mod searchbar;
 mod settings;
 mod smtc;
 mod system_events;
@@ -96,6 +97,7 @@ struct AppState {
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
+    searchbar: Option<searchbar::SearchBarWindow>,
     settings_splash_shown: bool,
     tray_menu: Option<TrayMenuWindow>,
     hotkeys: hotkey::GlobalHotkeyManager,
@@ -358,6 +360,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         audio,
         island,
         settings: None,
+        searchbar: None,
         settings_splash_shown: false,
         tray_menu: None,
         hotkeys,
@@ -676,6 +679,40 @@ fn open_or_focus_settings(app: &mut AppState) {
         Err(err) => {
             logger::error("SETTINGS", &format!("Failed to open Settings: {:?}", err));
         }
+    }
+}
+
+fn open_or_focus_searchbar(app: &mut AppState) {
+    if let Some(ref mut sb) = app.searchbar {
+        sb.show(&app.gpu, &app.cfg);
+        app.schedule_memory_trim(4);
+        return;
+    }
+    match searchbar::SearchBarWindow::create(
+        &app.gpu,
+        &app.comp_host,
+        &app.cfg,
+        searchbar_wndproc,
+    ) {
+        Ok(mut sb) => {
+            logger::info("SEARCH", "Search bar opened");
+            sb.show(&app.gpu, &app.cfg);
+            app.searchbar = Some(sb);
+            app.schedule_memory_trim(4);
+        }
+        Err(err) => {
+            logger::error("SEARCH", &format!("Failed to open the search bar: {:?}", err));
+        }
+    }
+}
+
+fn close_searchbar(app: &mut AppState) {
+    if let Some(mut sb) = app.searchbar.take() {
+        sb.hide();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(sb.hwnd);
+        }
+        app.schedule_memory_trim(2);
     }
 }
 
@@ -1175,6 +1212,12 @@ unsafe extern "system" fn island_wndproc(
                         &format!("Toggle visible triggered -> hidden={}", app.cfg.hidden),
                     );
                     touched = true;
+                } else if id == hotkey::HOTKEY_ID_SEARCH_BAR {
+                    if app.cfg.search_bar_enabled {
+                        open_or_focus_searchbar(app);
+                    }
+                    handled = true;
+                    return;
                 } else if id == hotkey::HOTKEY_ID_TOGGLE_EXPAND {
                     if app.cfg.hidden {
                         app.cfg.hidden = false;
@@ -1417,6 +1460,127 @@ unsafe extern "system" fn tray_menu_wndproc(
                     if app.tray_menu.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                         app.tray_menu = None;
                         app.schedule_memory_trim(3);
+                    }
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
+    if handled {
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn searchbar_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+        VK_RETURN, VK_RIGHT,
+    };
+
+    let mut handled = false;
+    let mut close = false;
+
+    APP.with(|cell| {
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = opt.as_mut() else {
+            return;
+        };
+        let Some(sb) = app.searchbar.as_mut() else {
+            return;
+        };
+        if sb.hwnd != hwnd {
+            return;
+        }
+        match msg {
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        sb.insert_char(ch);
+                        sb.render(&app.gpu, &app.cfg);
+                        handled = true;
+                    }
+                }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u16;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                match vk {
+                    v if v == VK_ESCAPE.0 => close = true,
+                    v if v == VK_RETURN.0 => {
+                        if sb.submit(&app.cfg) {
+                            close = true;
+                        }
+                    }
+                    v if v == VK_BACK.0 => {
+                        sb.backspace();
+                        sb.render(&app.gpu, &app.cfg);
+                    }
+                    v if v == VK_DELETE.0 => {
+                        sb.delete();
+                        sb.render(&app.gpu, &app.cfg);
+                    }
+                    v if v == VK_LEFT.0 => {
+                        sb.move_caret(-1);
+                        sb.render(&app.gpu, &app.cfg);
+                    }
+                    v if v == VK_RIGHT.0 => {
+                        sb.move_caret(1);
+                        sb.render(&app.gpu, &app.cfg);
+                    }
+                    v if v == VK_HOME.0 => {
+                        sb.home();
+                        sb.render(&app.gpu, &app.cfg);
+                    }
+                    v if v == VK_END.0 => {
+                        sb.end();
+                        sb.render(&app.gpu, &app.cfg);
+                    }
+                    v if v == VK_A.0 && ctrl => {
+                        sb.select_all = true;
+                    }
+                    _ => {}
+                }
+                handled = true;
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
+                if wparam.0 == searchbar::SEARCHBAR_TIMER_CARET {
+                    sb.caret_on = !sb.caret_on;
+                    sb.render(&app.gpu, &app.cfg);
+                    handled = true;
+                }
+            }
+            WM_KILLFOCUS => {
+                close = true;
+                handled = true;
+            }
+            WM_LBUTTONDOWN => {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetFocus(hwnd);
+                handled = true;
+            }
+            WM_CLOSE => {
+                close = true;
+                handled = true;
+            }
+            _ => {}
+        }
+    });
+
+    if close {
+        APP.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    if app.searchbar.as_ref().is_some_and(|sb| sb.hwnd == hwnd) {
+                        close_searchbar(app);
                     }
                 }
             }

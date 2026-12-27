@@ -187,6 +187,58 @@ pub enum ToastSound {
     Mute,
 }
 
+/// Which search engine the Ctrl+Space search bar opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchEngine {
+    Google,
+    Bing,
+    DuckDuckGo,
+}
+
+/// Percent-encodes a query for a URL (`?q=`).
+pub fn url_encode_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len() + 8);
+    for b in query.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+impl SearchEngine {
+    pub fn search_url(self, query: &str) -> String {
+        let q = url_encode_query(query.trim());
+        match self {
+            Self::Google => format!("https://www.google.com/search?q={q}"),
+            Self::Bing => format!("https://www.bing.com/search?q={q}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={q}"),
+        }
+    }
+}
+
+/// How wide the search bar pill is (three appearance modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchBarStyle {
+    Pill,
+    Bar,
+    Wide,
+}
+
+impl SearchBarStyle {
+    pub fn width_dip(self) -> f32 {
+        match self {
+            Self::Pill => 340.0,
+            Self::Bar => 480.0,
+            Self::Wide => 640.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IslandPosition {
     Top,
@@ -337,6 +389,11 @@ pub struct AppConfig {
     pub mouse_passthrough: bool,
     pub hotkey_toggle_visible: String,
     pub hotkey_toggle_expand: String,
+    pub hotkey_search_bar: String,
+    pub search_bar_enabled: bool,
+    pub search_bar_style: SearchBarStyle,
+    pub search_bar_x_offset: f32,
+    pub search_engine: SearchEngine,
     pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
@@ -516,6 +573,11 @@ impl Default for AppConfig {
             mouse_passthrough: false,
             hotkey_toggle_visible: String::new(),
             hotkey_toggle_expand: String::new(),
+            hotkey_search_bar: "Ctrl+Space".to_string(),
+            search_bar_enabled: true,
+            search_bar_style: SearchBarStyle::Pill,
+            search_bar_x_offset: 0.0,
+            search_engine: SearchEngine::Google,
             widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
@@ -877,6 +939,8 @@ impl AppConfig {
         }
         self.hotkey_toggle_visible = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_visible);
         self.hotkey_toggle_expand = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_expand);
+        self.hotkey_search_bar = crate::hotkey::normalize_hotkey_string(&self.hotkey_search_bar);
+        self.search_bar_x_offset = self.search_bar_x_offset.clamp(-600.0, 600.0);
         if !self.hotkey_toggle_visible.is_empty()
             && self.hotkey_toggle_visible == self.hotkey_toggle_expand
         {
