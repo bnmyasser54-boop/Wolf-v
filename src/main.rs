@@ -51,6 +51,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, SetWindowLongPtrW, SetForegroundWindow, GWL_EXSTYLE, WS_EX_NOACTIVATE,
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
     RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, TranslateMessage,
@@ -97,7 +98,6 @@ struct AppState {
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
-    searchbar: Option<searchbar::SearchBarWindow>,
     settings_splash_shown: bool,
     tray_menu: Option<TrayMenuWindow>,
     hotkeys: hotkey::GlobalHotkeyManager,
@@ -360,7 +360,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         audio,
         island,
         settings: None,
-        searchbar: None,
         settings_splash_shown: false,
         tray_menu: None,
         hotkeys,
@@ -682,38 +681,56 @@ fn open_or_focus_settings(app: &mut AppState) {
     }
 }
 
-fn open_or_focus_searchbar(app: &mut AppState) {
-    if let Some(ref mut sb) = app.searchbar {
-        sb.show(&app.gpu, &app.cfg);
-        app.schedule_memory_trim(4);
-        return;
+/// Ctrl+Space: turns the island pill itself into the search field and hands it the keyboard.
+fn open_search(app: &mut AppState) {
+    if app.cfg.hidden {
+        app.cfg.hidden = false;
+        app.cfg.save();
     }
-    match searchbar::SearchBarWindow::create(
+    app.island.open_search();
+    unsafe {
+        let hwnd = app.island.hwnd;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (ex as u32 & !WS_EX_NOACTIVATE.0) as isize,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+    }
+    let snap = app.smtc.snapshot();
+    render_island(
+        &mut app.island,
         &app.gpu,
-        &app.comp_host,
         &app.cfg,
-        searchbar_wndproc,
-    ) {
-        Ok(mut sb) => {
-            logger::info("SEARCH", "Search bar opened");
-            sb.show(&app.gpu, &app.cfg);
-            app.searchbar = Some(sb);
-            app.schedule_memory_trim(4);
-        }
-        Err(err) => {
-            logger::error("SEARCH", &format!("Failed to open the search bar: {:?}", err));
-        }
-    }
+        &snap,
+        &app.audio,
+        app.active_lyric.as_deref(),
+    );
+    logger::info("SEARCH", "Search mode opened");
 }
 
-fn close_searchbar(app: &mut AppState) {
-    if let Some(mut sb) = app.searchbar.take() {
-        sb.hide();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(sb.hwnd);
-        }
-        app.schedule_memory_trim(2);
+/// Leaves the search mode and gives the island its no-activate style back.
+fn close_search(app: &mut AppState) {
+    if !app.island.search_active() {
+        return;
     }
+    app.island.close_search();
+    unsafe {
+        let hwnd = app.island.hwnd;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex as u32 | WS_EX_NOACTIVATE.0) as isize);
+    }
+    let snap = app.smtc.snapshot();
+    render_island(
+        &mut app.island,
+        &app.gpu,
+        &app.cfg,
+        &snap,
+        &app.audio,
+        app.active_lyric.as_deref(),
+    );
 }
 
 fn close_settings(app: &mut AppState) {
@@ -837,7 +854,14 @@ unsafe extern "system" fn island_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE as isize);
+        let searching = APP.with(|cell| {
+            cell.try_borrow().ok().is_some_and(|opt| {
+                opt.as_ref().is_some_and(|app| app.island.search_active())
+            })
+        });
+        if !searching {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
     }
 
     let mut handled = false;
@@ -890,6 +914,72 @@ unsafe extern "system" fn island_wndproc(
             app.island.ensure_topmost_if_needed(own_overlay);
             handled = true;
             return;
+        }
+
+        // Ctrl+Space search mode: the pill takes the keyboard until Esc / a click elsewhere.
+        if app.island.search_active() {
+            match msg {
+                WM_CHAR => {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control() {
+                            if let Some(ref mut st) = app.island.search {
+                                st.insert_char(ch);
+                            }
+                            app.island.mark_dirty();
+                        }
+                    }
+                    handled = true;
+                    return;
+                }
+                WM_KEYDOWN => {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
+                        VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+                    };
+                    let vk = wparam.0 as u16;
+                    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let mut close = false;
+                    let mut submit = false;
+                    if let Some(ref mut st) = app.island.search {
+                        match vk {
+                            v if v == VK_ESCAPE.0 => close = true,
+                            v if v == VK_RETURN.0 => submit = true,
+                            v if v == VK_BACK.0 => st.backspace(),
+                            v if v == VK_DELETE.0 => st.delete(),
+                            v if v == VK_LEFT.0 => st.move_caret(-1),
+                            v if v == VK_RIGHT.0 => st.move_caret(1),
+                            v if v == VK_HOME.0 => st.home(),
+                            v if v == VK_END.0 => st.end(),
+                            v if v == VK_A.0 && ctrl => st.select_all = true,
+                            _ => {}
+                        }
+                    }
+                    if submit {
+                        let query = app
+                            .island
+                            .search
+                            .as_ref()
+                            .map(|s| s.text.clone())
+                            .unwrap_or_default();
+                        if crate::searchbar::submit(&app.cfg, &query) {
+                            close = true;
+                        }
+                    }
+                    if close {
+                        close_search(app);
+                    } else {
+                        app.island.mark_dirty();
+                    }
+                    handled = true;
+                    return;
+                }
+                WM_KILLFOCUS => {
+                    close_search(app);
+                    handled = true;
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match msg {
@@ -1214,7 +1304,11 @@ unsafe extern "system" fn island_wndproc(
                     touched = true;
                 } else if id == hotkey::HOTKEY_ID_SEARCH_BAR {
                     if app.cfg.search_bar_enabled {
-                        open_or_focus_searchbar(app);
+                        if app.island.search_active() {
+                            close_search(app);
+                        } else {
+                            open_search(app);
+                        }
                     }
                     handled = true;
                     return;
@@ -1460,127 +1554,6 @@ unsafe extern "system" fn tray_menu_wndproc(
                     if app.tray_menu.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                         app.tray_menu = None;
                         app.schedule_memory_trim(3);
-                    }
-                }
-            }
-        });
-        return LRESULT(0);
-    }
-
-    if handled {
-        LRESULT(0)
-    } else {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
-}
-
-unsafe extern "system" fn searchbar_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-        VK_RETURN, VK_RIGHT,
-    };
-
-    let mut handled = false;
-    let mut close = false;
-
-    APP.with(|cell| {
-        let Ok(mut opt) = cell.try_borrow_mut() else {
-            return;
-        };
-        let Some(app) = opt.as_mut() else {
-            return;
-        };
-        let Some(sb) = app.searchbar.as_mut() else {
-            return;
-        };
-        if sb.hwnd != hwnd {
-            return;
-        }
-        match msg {
-            WM_CHAR => {
-                if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                    if !ch.is_control() {
-                        sb.insert_char(ch);
-                        sb.render(&app.gpu, &app.cfg);
-                        handled = true;
-                    }
-                }
-            }
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let vk = wparam.0 as u16;
-                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                match vk {
-                    v if v == VK_ESCAPE.0 => close = true,
-                    v if v == VK_RETURN.0 => {
-                        if sb.submit(&app.cfg) {
-                            close = true;
-                        }
-                    }
-                    v if v == VK_BACK.0 => {
-                        sb.backspace();
-                        sb.render(&app.gpu, &app.cfg);
-                    }
-                    v if v == VK_DELETE.0 => {
-                        sb.delete();
-                        sb.render(&app.gpu, &app.cfg);
-                    }
-                    v if v == VK_LEFT.0 => {
-                        sb.move_caret(-1);
-                        sb.render(&app.gpu, &app.cfg);
-                    }
-                    v if v == VK_RIGHT.0 => {
-                        sb.move_caret(1);
-                        sb.render(&app.gpu, &app.cfg);
-                    }
-                    v if v == VK_HOME.0 => {
-                        sb.home();
-                        sb.render(&app.gpu, &app.cfg);
-                    }
-                    v if v == VK_END.0 => {
-                        sb.end();
-                        sb.render(&app.gpu, &app.cfg);
-                    }
-                    v if v == VK_A.0 && ctrl => {
-                        sb.select_all = true;
-                    }
-                    _ => {}
-                }
-                handled = true;
-            }
-            windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
-                if wparam.0 == searchbar::SEARCHBAR_TIMER_CARET {
-                    sb.caret_on = !sb.caret_on;
-                    sb.render(&app.gpu, &app.cfg);
-                    handled = true;
-                }
-            }
-            WM_KILLFOCUS => {
-                close = true;
-                handled = true;
-            }
-            WM_LBUTTONDOWN => {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
-                handled = true;
-            }
-            WM_CLOSE => {
-                close = true;
-                handled = true;
-            }
-            _ => {}
-        }
-    });
-
-    if close {
-        APP.with(|cell| {
-            if let Ok(mut opt) = cell.try_borrow_mut() {
-                if let Some(app) = opt.as_mut() {
-                    if app.searchbar.as_ref().is_some_and(|sb| sb.hwnd == hwnd) {
-                        close_searchbar(app);
                     }
                 }
             }

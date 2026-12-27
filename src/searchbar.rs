@@ -1,309 +1,49 @@
-//! Search bar (Ctrl+Space): a small glass pill that takes the keyboard, lets you type a
-//! query and opens it in the chosen search engine with Enter. Esc or clicking elsewhere
-//! closes it.
+//! Search bar state: Ctrl+Space turns the **island pill itself** into a search field
+//! (same pill, no separate window, no size change) — type a query, Enter opens it in the
+//! chosen search engine, Esc (or clicking anywhere else) leaves the mode.
 //!
-//! Three appearance modes come from `AppConfig::search_bar_style` (Pill / Bar / Wide) and
-//! the horizontal position from `AppConfig::search_bar_x_offset` (drag the slider in
-//! Settings → Search).
+//! Keyword shortcuts work like a browser address bar: `yt cute cat` searches YouTube,
+//! `gh tokio` searches GitHub, and the same keywords also match when typed on an Arabic
+//! keyboard layout (`غف cute cat` = `yt cute cat`).
 
-use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext5;
-use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_PRESENT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::core::w;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
 use crate::config::AppConfig;
-use crate::gfx::backdrop::WindowSwapChainComposition;
-use crate::gfx::{rgba, GpuContext};
-use crate::island::renderer::Rect;
-use crate::settings::components::{self, Theme};
 
-/// Blink timer for the text caret.
-pub const SEARCHBAR_TIMER_CARET: usize = 0x5B;
-/// Height of the search pill in DIPs.
-pub const SEARCHBAR_H_DIP: f32 = 46.0;
-const MAX_QUERY_CHARS: usize = 256;
+/// Longest query the pill accepts (characters).
+pub const MAX_QUERY_CHARS: usize = 160;
 
-pub struct SearchBarWindow {
-    pub hwnd: HWND,
-    dpi: f32,
-    swap_chain: IDXGISwapChain1,
-    dc: ID2D1DeviceContext5,
-    target_bitmap: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
-    _comp: WindowSwapChainComposition,
-    dwrite_factory: IDWriteFactory,
-    fmt_query: IDWriteTextFormat,
-    fmt_engine: IDWriteTextFormat,
-    /// Typed query.
+/// Keyword shortcuts consumed when the query starts with `<keyword> `.
+const KEYWORDS: &[(&str, &str)] = &[
+    ("yt", "https://www.youtube.com/results?search_query={}"),
+    ("gh", "https://github.com/search?q={}"),
+    ("w", "https://en.wikipedia.org/w/index.php?search={}"),
+    ("g", "https://www.google.com/search?q={}"),
+    ("b", "https://www.bing.com/search?q={}"),
+    ("ddg", "https://duckduckgo.com/?q={}"),
+];
+
+/// What the pill is showing right now.
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
     pub text: String,
     /// Caret position as a character index into `text`.
     pub caret: usize,
     pub caret_on: bool,
     /// Ctrl+A: the next typed character replaces the whole query.
     pub select_all: bool,
-    /// Current window width in DIPs (so a style change can re-layout).
-    width_dip: f32,
-    offset_dip: f32,
-    px_w: i32,
-    px_h: i32,
 }
 
-impl SearchBarWindow {
-    pub fn create(
-        gpu: &GpuContext,
-        comp_host: &crate::gfx::backdrop::CompositionHost,
-        cfg: &AppConfig,
-        wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    ) -> Result<Self> {
-        unsafe {
-            let hinst = GetModuleHandleW(None)?;
-            let class_name = w!("Wacisland_SearchBar_Class");
-            let cursor_ibeam = LoadCursorW(None, IDC_IBEAM)?;
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(wndproc),
-                hInstance: hinst.into(),
-                hCursor: cursor_ibeam,
-                lpszClassName: class_name,
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-
-            let width_dip = cfg.search_bar_style.width_dip();
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-                class_name,
-                &HSTRING::from("Wacisland Search"),
-                WS_POPUP | WS_VISIBLE,
-                0,
-                0,
-                (width_dip * 1.0) as i32,
-                SEARCHBAR_H_DIP as i32,
-                None,
-                None,
-                hinst,
-                None,
-            )?;
-
-            let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-            let scale = dpi / 96.0;
-            let w_px = (width_dip * scale).round() as i32;
-            let h_px = (SEARCHBAR_H_DIP * scale).round() as i32;
-            let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
-            let dc = gpu.create_device_context(dpi)?;
-            let target_bitmap = gpu.bind_swap_chain_target(&dc, &swap_chain, dpi)?;
-            let comp = WindowSwapChainComposition::new(
-                comp_host,
-                hwnd,
-                &swap_chain,
-                w_px as f32,
-                h_px as f32,
-                dpi,
-            )?;
-            let fmt_query = gpu.create_text_format(
-                "Segoe UI",
-                15.0,
-                DWRITE_FONT_WEIGHT(500),
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_engine = gpu.create_text_format(
-                "Segoe UI",
-                12.0,
-                DWRITE_FONT_WEIGHT(600),
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-
-            Ok(Self {
-                hwnd,
-                dpi,
-                swap_chain,
-                dc,
-                target_bitmap: Some(target_bitmap),
-                _comp: comp,
-                dwrite_factory: gpu.dwrite_factory.clone(),
-                fmt_query,
-                fmt_engine,
-                text: String::new(),
-                caret: 0,
-                caret_on: true,
-                select_all: false,
-                width_dip,
-                offset_dip: cfg.search_bar_x_offset,
-                px_w: w_px,
-                px_h: h_px,
-            })
+impl SearchState {
+    pub fn new() -> Self {
+        Self {
+            text: String::new(),
+            caret: 0,
+            caret_on: true,
+            select_all: false,
         }
-    }
-
-    /// Places the pill at the top of the island's monitor, horizontally centred plus the
-    /// user's left/right offset, and hands it the keyboard.
-    pub fn show(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
-        self.text.clear();
-        self.caret = 0;
-        self.select_all = false;
-        self.caret_on = true;
-        self.place(gpu, cfg);
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
-            SetTimer(self.hwnd, SEARCHBAR_TIMER_CARET, 500, None);
-        }
-        self.render(gpu, cfg);
-    }
-
-    pub fn hide(&mut self) {
-        unsafe {
-            let _ = KillTimer(self.hwnd, SEARCHBAR_TIMER_CARET);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-    }
-
-    /// Applies the current style width and x offset to the window (and its swap chain).
-    fn place(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
-        unsafe {
-            let dpi = (GetDpiForWindow(self.hwnd) as f32).max(96.0);
-            self.dpi = dpi;
-            let scale = dpi / 96.0;
-            let width_dip = cfg.search_bar_style.width_dip();
-            self.width_dip = width_dip;
-            self.offset_dip = cfg.search_bar_x_offset;
-            let w_px = (width_dip * scale).round().max(1.0) as i32;
-            let h_px = (SEARCHBAR_H_DIP * scale).round().max(1.0) as i32;
-
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let (left, top, right) = if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right)
-            } else {
-                (0, 0, 1920)
-            };
-            let x =
-                left + (right - left - w_px) / 2 + (cfg.search_bar_x_offset * scale).round() as i32;
-            let y = top + (86.0 * scale).round() as i32;
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE);
-
-            if w_px != self.px_w || h_px != self.px_h {
-                self.px_w = w_px;
-                self.px_h = h_px;
-                self.dc.SetTarget(None);
-                self.target_bitmap = None;
-                let _ = self.swap_chain.ResizeBuffers(
-                    2,
-                    w_px as u32,
-                    h_px as u32,
-                    DXGI_FORMAT_UNKNOWN,
-                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-                );
-                if let Ok(bmp) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, dpi) {
-                    self.target_bitmap = Some(bmp);
-                }
-            }
-        }
-    }
-
-    pub fn render(&mut self, _gpu: &GpuContext, cfg: &AppConfig) {
-        let Some(target_bitmap) = self.target_bitmap.as_ref() else {
-            return;
-        };
-        let theme = Theme::from_dark(cfg.is_dark_effective());
-        let w = self.width_dip;
-        let h = SEARCHBAR_H_DIP;
-        let _paint = components::PaintScope::begin(&self.dc);
-        unsafe {
-            self.dc.SetTarget(target_bitmap);
-            self.dc.BeginDraw();
-            self.dc.Clear(None);
-
-            let rect = Rect { x: 0.0, y: 0.0, w, h };
-            components::fill_rr(&self.dc, rect, h * 0.5, theme.card_bg);
-            components::stroke_rr(&self.dc, rect, h * 0.5, 1.0, rgba(1.0, 1.0, 1.0, 0.12));
-
-            // Engine name on the right.
-            let engine_rect = Rect { x: w - 110.0, y: 0.0, w: 96.0, h };
-            let engine = match cfg.search_engine {
-                crate::config::SearchEngine::Google => "Google",
-                crate::config::SearchEngine::Bing => "Bing",
-                crate::config::SearchEngine::DuckDuckGo => "DuckDuckGo",
-            };
-            components::draw_text_raw_s(
-                &self.dc,
-                engine,
-                &self.fmt_engine,
-                engine_rect,
-                theme.text_muted,
-            );
-
-            // Query text (or a placeholder) and the caret.
-            let text_rect = Rect { x: 18.0, y: 0.0, w: w - 140.0, h };
-            if self.text.is_empty() {
-                components::draw_text_raw_s(
-                    &self.dc,
-                    &crate::i18n::tr("搜索或输入网址…"),
-                    &self.fmt_query,
-                    text_rect,
-                    theme.text_muted,
-                );
-            } else {
-                components::draw_text_raw_s(&self.dc, &self.text, &self.fmt_query, text_rect, theme.text_primary);
-            }
-            let caret_x = 18.0 + self.measure_query();
-            if self.caret_on {
-                components::fill_rr(
-                    &self.dc,
-                    Rect { x: caret_x, y: 12.0, w: 2.0, h: h - 24.0 },
-                    1.0,
-                    theme.text_primary,
-                );
-            }
-
-            let _ = self.dc.EndDraw(None, None);
-            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
-            self.dc.SetTarget(None);
-        }
-    }
-
-    /// Width of the part of the query before the caret, so the caret sits where typing is.
-    fn measure_query(&self) -> f32 {
-        let prefix: String = self.text.chars().take(self.caret).collect();
-        if prefix.is_empty() {
-            return 0.0;
-        }
-        crate::gfx::with_utf16(&prefix, |wide| unsafe {
-            match self
-                .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_query, 4096.0, SEARCHBAR_H_DIP)
-            {
-                Ok(layout) => {
-                    let mut m = DWRITE_TEXT_METRICS::default();
-                    if layout.GetMetrics(&mut m).is_ok() {
-                        m.widthIncludingTrailingWhitespace
-                    } else {
-                        0.0
-                    }
-                }
-                Err(_) => 0.0,
-            }
-        })
     }
 
     pub fn caret_chars(&self) -> usize {
@@ -311,7 +51,7 @@ impl SearchBarWindow {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        if ch == '\r' || ch == '\n' || ch == '\t' {
+        if ch.is_control() {
             return;
         }
         if self.select_all {
@@ -354,19 +94,14 @@ impl SearchBarWindow {
     }
 
     pub fn delete(&mut self) {
-        let byte = self
-            .text
-            .char_indices()
-            .nth(self.caret)
-            .map(|(i, _)| i);
-        if let Some(b) = byte {
+        if let Some(b) = self.text.char_indices().nth(self.caret).map(|(i, _)| i) {
             self.text.remove(b);
         }
     }
 
     pub fn move_caret(&mut self, delta: i32) {
-        let n = self.caret_chars();
-        self.caret = (self.caret as i32 + delta).clamp(0, n as i32) as usize;
+        let n = self.caret_chars() as i32;
+        self.caret = (self.caret as i32 + delta).clamp(0, n) as usize;
         self.select_all = false;
         self.caret_on = true;
     }
@@ -380,18 +115,185 @@ impl SearchBarWindow {
         self.caret = self.caret_chars();
         self.select_all = false;
     }
+}
 
-    /// Opens the query in the default browser. Returns false when there is nothing to open.
-    pub fn submit(&self, cfg: &AppConfig) -> bool {
-        let q = self.text.trim();
-        if q.is_empty() {
-            return false;
+/// Arabic (101) keyboard layout → the QWERTY key the same finger presses, so a keyword
+/// typed with the Arabic layout still matches (`غف` = `yt`, `شىهةث` = `anime`).
+fn arabic_layout_to_qwerty(c: char) -> char {
+    match c {
+        'ض' => 'q',
+        'ص' => 'w',
+        'ث' => 'e',
+        'ق' => 'r',
+        'ف' => 't',
+        'غ' => 'y',
+        'ع' => 'u',
+        'ه' => 'i',
+        'خ' => 'o',
+        'ح' => 'p',
+        'ش' => 'a',
+        'س' => 's',
+        'ي' => 'd',
+        'ب' => 'f',
+        'ل' => 'g',
+        'ا' => 'h',
+        'ت' => 'j',
+        'ن' => 'k',
+        'م' => 'l',
+        'ئ' => 'z',
+        'ء' => 'x',
+        'ؤ' => 'c',
+        'ر' => 'v',
+        'ى' => 'n',
+        'ة' => 'm',
+        'و' => ',',
+        'ز' => '.',
+        'ظ' => '/',
+        _ => c,
+    }
+}
+
+/// The keyword a token spells, matching both the Latin and the Arabic layout.
+fn keyword_key(token: &str) -> String {
+    token
+        .chars()
+        .map(|c| arabic_layout_to_qwerty(c.to_ascii_lowercase()))
+        .collect()
+}
+
+fn percent_encode(query: &str) -> String {
+    crate::config::url_encode_query(query)
+}
+
+/// True when the text looks like a URL or a bare domain (`github.com`, `example.com/x`).
+fn looks_like_url(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return false;
+    }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return true;
+    }
+    // A dot with something on both sides and no spaces — a bare domain.
+    match t.split_once('.') {
+        Some((head, tail)) => {
+            !head.is_empty()
+                && !tail.is_empty()
+                && tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && !t.ends_with('.')
         }
-        let url = cfg.search_engine.search_url(q);
-        let wide = HSTRING::from(url.as_str());
-        unsafe {
-            ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+        None => false,
+    }
+}
+
+/// Turns what the user typed into the URL Enter should open.
+pub fn resolve_url(cfg: &AppConfig, text: &str) -> Option<String> {
+    let q = text.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some((token, rest)) = q.split_once(' ') {
+        let key = keyword_key(token);
+        if let Some((_, template)) = KEYWORDS.iter().find(|(name, _)| *name == key) {
+            let rest = rest.trim();
+            let target = if rest.is_empty() {
+                let _ = template;
+                return None;
+            } else if looks_like_url(rest) {
+                rest.to_string()
+            } else {
+                percent_encode(rest)
+            };
+            return Some(template.replace("{}", &target));
         }
-        true
+    }
+    if looks_like_url(q) {
+        let url = if q.starts_with("http://") || q.starts_with("https://") {
+            q.to_string()
+        } else {
+            format!("https://{q}")
+        };
+        return Some(url);
+    }
+    Some(cfg.search_engine.search_url(q))
+}
+
+/// Opens a URL in the default browser.
+pub fn open_url(url: &str) {
+    let wide = windows::core::HSTRING::from(url);
+    unsafe {
+        ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+    }
+}
+
+/// Opens the typed query (returns false when there was nothing to open).
+pub fn submit(cfg: &AppConfig, text: &str) -> bool {
+    let Some(url) = resolve_url(cfg, text) else {
+        return false;
+    };
+    open_url(&url);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, SearchEngine};
+
+    #[test]
+    fn typing_edits_around_the_caret() {
+        let mut s = SearchState::new();
+        for c in "cat".chars() {
+            s.insert_char(c);
+        }
+        assert_eq!(s.text, "cat");
+        s.move_caret(-1);
+        s.insert_char('s');
+        assert_eq!(s.text, "cast");
+        s.backspace();
+        assert_eq!(s.text, "cat");
+        s.delete();
+        assert_eq!(s.text, "ca");
+        s.select_all = true;
+        s.insert_char('d');
+        assert_eq!(s.text, "d");
+        assert_eq!(s.caret, 1);
+    }
+
+    #[test]
+    fn keywords_work_in_latin_and_arabic_layout() {
+        let cfg = AppConfig::default();
+        let latin = resolve_url(&cfg, "yt cute cat").unwrap();
+        assert_eq!(latin, "https://www.youtube.com/results?search_query=cute+cat");
+        // غف = yt on an Arabic keyboard layout.
+        let arabic = resolve_url(&cfg, "غف cute cat").unwrap();
+        assert_eq!(arabic, latin);
+        // شىهةث = anime — no keyword, so it goes to the selected engine.
+        let anime = resolve_url(&cfg, "شىهةث").unwrap();
+        assert_eq!(anime, cfg.search_engine.search_url("شىهةث"));
+    }
+
+    #[test]
+    fn urls_open_as_typed_and_plain_text_searches() {
+        let cfg = AppConfig::default();
+        assert_eq!(
+            resolve_url(&cfg, "https://example.com/a?b=1").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(
+            resolve_url(&cfg, "github.com/rust-lang").as_deref(),
+            Some("https://github.com/rust-lang")
+        );
+        assert_eq!(
+            resolve_url(&cfg, "hello world").unwrap(),
+            cfg.search_engine.search_url("hello world")
+        );
+        assert!(resolve_url(&cfg, "   ").is_none());
+        let mut bing = AppConfig::default();
+        bing.search_engine = SearchEngine::Bing;
+        assert!(resolve_url(&bing, "hello").unwrap().contains("bing.com"));
     }
 }

@@ -1091,6 +1091,14 @@ mod tests {
     }
 }
 
+/// What the search field in the pill shows.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SearchRenderState {
+    pub text: String,
+    pub caret: usize,
+    pub caret_on: bool,
+}
+
 pub struct IslandRenderer {
     fmt_compact_title: IDWriteTextFormat,
     fmt_compact_lyric: IDWriteTextFormat,
@@ -1126,6 +1134,9 @@ pub struct IslandRenderer {
     cached_art_clip_key: (i32, i32, i32, i32, i32),
     cached_art_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
     svg: SvgIconCache,
+    /// Search mode (Ctrl+Space): when set, the pill shows the search field instead of the
+    /// normal content.
+    pub(super) search: Option<SearchRenderState>,
     notice_text: String,
     notice_text_width:f32,
 
@@ -1336,6 +1347,7 @@ impl IslandRenderer {
             cached_art_clip_key: (-1, -1, -1, -1, -1),
             cached_art_clip_geo: None,
             svg: SvgIconCache::new(),
+            search: None,
             notice_text:String::new(),
             notice_text_width:0.0,
             album_art: None,
@@ -3071,6 +3083,10 @@ impl IslandRenderer {
         );
 
         let paint_content = |renderer: &mut Self, skip_weather_sky_backdrop: bool| {
+            if let Some(search) = renderer.search.clone() {
+                renderer.draw_search_content(gpu, dc, cfg, pill, &search);
+                return;
+            }
             if let Some(banner) = power_banner {
                 match banner {
                     Banner::Power(power) => {
@@ -3632,6 +3648,94 @@ impl IslandRenderer {
             }
         }
     }
+    /// Search mode: the pill itself becomes a search field — a magnifier where the album
+    /// art sits, the typed query, and a blinking caret. Nothing grows or changes size.
+    fn draw_search_content(
+        &mut self,
+        gpu: &GpuContext,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        pill: Rect,
+        s: &SearchRenderState,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let tone = if is_dark { 0.96 } else { 0.09 };
+        let hex = if is_dark { 0xF2F2F2 } else { 0x1A1A1A };
+        let cy = pill.y + pill.h * 0.5;
+
+        // Magnifier icon in the album-art spot on the left.
+        let icon_size = (pill.h * 0.40).clamp(12.0, 19.0);
+        let icon_x = pill.x + 14.0;
+        self.svg
+            .draw(dc, IconKind::Search, icon_x, cy - icon_size * 0.5, icon_size, hex, 0.92);
+
+        // Query text (or the placeholder) after the icon.
+        let text_left = icon_x + icon_size + 8.0;
+        let text_right = pill.x + pill.w - 12.0;
+        let lane_w = (text_right - text_left).max(8.0);
+        let fmt = &self.fmt_compact_title;
+        let prefix: String = s.text.chars().take(s.caret).collect();
+        let prefix_w = Self::measure_text_width_with_format(gpu, fmt, &prefix);
+        // Scroll the text so the caret stays inside the lane.
+        let shift = if prefix_w > lane_w - 4.0 {
+            prefix_w - (lane_w - 4.0)
+        } else {
+            0.0
+        };
+        unsafe {
+            dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: text_left,
+                    top: pill.y,
+                    right: text_right,
+                    bottom: pill.y + pill.h,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            if s.text.is_empty() {
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.45));
+                draw_text(
+                    dc,
+                    "Search",
+                    fmt,
+                    D2D_RECT_F {
+                        left: text_left,
+                        top: pill.y,
+                        right: text_left + 2000.0,
+                        bottom: pill.y + pill.h,
+                    },
+                    &self.solid_brush,
+                );
+            } else {
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
+                draw_text(
+                    dc,
+                    &s.text,
+                    fmt,
+                    D2D_RECT_F {
+                        left: text_left - shift,
+                        top: pill.y,
+                        right: text_left - shift + 4000.0,
+                        bottom: pill.y + pill.h,
+                    },
+                    &self.solid_brush,
+                );
+            }
+            if s.caret_on {
+                let caret_x = (text_left + prefix_w - shift).clamp(text_left, text_right - 1.0);
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.95));
+                let caret = D2D_RECT_F {
+                    left: caret_x,
+                    top: cy - (pill.h * 0.26).min(9.0),
+                    right: caret_x + 1.6,
+                    bottom: cy + (pill.h * 0.26).min(9.0),
+                };
+                dc.FillRectangle(&caret, &self.solid_brush);
+            }
+            dc.PopAxisAlignedClip();
+        }
+    }
+
     fn draw_idle_clock(&self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, pill: Rect, alpha: f32) {
         let (clock, _) = current_local_time_strings(cfg.use_24h_time, cfg.idle_time_style);
         let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };

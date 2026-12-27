@@ -492,6 +492,8 @@ pub struct IslandWindow {
 
     pub expanded: bool,
     pub is_visible: bool,
+    /// Ctrl+Space search mode: the pill itself becomes a search field.
+    pub search: Option<crate::searchbar::SearchState>,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
     game_mode_active: bool,
@@ -788,6 +790,7 @@ impl IslandWindow {
                 motion_enabled: system_animation_enabled(),
                 expanded: false,
                 is_visible: false,
+                search: None,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
                 game_mode_active: false,
@@ -1343,6 +1346,25 @@ impl IslandWindow {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
             self.hotkey_expanded_sticky = true;
             self.set_expanded_with_reason(true, "global_hotkey");
+        }
+    }
+
+    /// True while the pill is the search field (Ctrl+Space mode).
+    pub fn search_active(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Turns the pill into the search field: collapsed, visible, empty query.
+    pub fn open_search(&mut self) {
+        self.search = Some(crate::searchbar::SearchState::new());
+        self.set_expanded(false);
+        self.mark_dirty();
+    }
+
+    /// Leaves the search mode (the pill goes back to its normal content).
+    pub fn close_search(&mut self) {
+        if self.search.take().is_some() {
+            self.mark_dirty();
         }
     }
 
@@ -2149,7 +2171,10 @@ impl IslandWindow {
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 self.pending_expand_target = hovered_target;
-                if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+                if cfg.expand_trigger == ExpandTrigger::Hover
+                    && !self.expanded
+                    && self.search.is_none()
+                {
                     let pill_growing_into_cursor = (self.width_spring.value
                         < self.width_spring.target - 0.5
                         || self.width_spring.velocity > 2.0)
@@ -2164,7 +2189,10 @@ impl IslandWindow {
             } else if !self.expanded {
                 self.pending_expand_target = hovered_target;
             }
-            if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+            if cfg.expand_trigger == ExpandTrigger::Hover
+                && !self.expanded
+                && self.search.is_none()
+            {
                 if let Some(t0) = self.hover_enter_at {
                     if t0.elapsed().as_millis() >= cfg.expand_delay_ms as u128 {
                         self.expanded_target = self.pending_expand_target;
@@ -4144,6 +4172,13 @@ impl IslandWindow {
                 })
             })
             .flatten();
+        self.renderer.search = self.search.as_ref().map(|s| {
+            crate::island::renderer::SearchRenderState {
+                text: s.text.clone(),
+                caret: s.caret,
+                caret_on: s.caret_on,
+            }
+        });
         {
             let (swap_chain, weather_vfx) = (&self.swap_chain, &mut self.weather_vfx);
             let mut bg_fn = |bg_pill: Rect| -> bool {
