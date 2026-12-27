@@ -42,6 +42,10 @@ jobs:
           Write-Host "version = $v"
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --quiet
+
       - name: Build release executable
         shell: pwsh
         run: cargo build --release
