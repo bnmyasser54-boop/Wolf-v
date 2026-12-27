@@ -1094,9 +1094,10 @@ mod tests {
 /// What the search field in the pill shows.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchRenderState {
+    /// Text typed after the (optional) shortcut keyword.
     pub text: String,
-    pub caret: usize,
-    pub caret_on: bool,
+    /// Hint shown when `text` is empty ("Search", "Search youtube.com").
+    pub hint: String,
 }
 
 pub struct IslandRenderer {
@@ -3084,7 +3085,7 @@ impl IslandRenderer {
 
         let paint_content = |renderer: &mut Self, skip_weather_sky_backdrop: bool| {
             if let Some(search) = renderer.search.clone() {
-                renderer.draw_search_content(gpu, dc, cfg, pill, &search);
+                renderer.draw_search_content(dc, cfg, pill, &search);
                 return;
             }
             if let Some(banner) = power_banner {
@@ -3649,10 +3650,9 @@ impl IslandRenderer {
         }
     }
     /// Search mode: the pill itself becomes a search field — a magnifier where the album
-    /// art sits, the typed query, and a blinking caret. Nothing grows or changes size.
+    /// art sits and the typed text (or its hint). Nothing grows or changes size.
     fn draw_search_content(
         &mut self,
-        gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         pill: Rect,
@@ -3669,19 +3669,10 @@ impl IslandRenderer {
         self.svg
             .draw(dc, IconKind::Search, icon_x, cy - icon_size * 0.5, icon_size, hex, 0.92);
 
-        // Query text (or the placeholder) after the icon.
         let text_left = icon_x + icon_size + 8.0;
         let text_right = pill.x + pill.w - 12.0;
-        let lane_w = (text_right - text_left).max(8.0);
-        let fmt = &self.fmt_compact_title;
-        let prefix: String = s.text.chars().take(s.caret).collect();
-        let prefix_w = Self::measure_text_width_with_format(gpu, fmt, &prefix);
-        // Scroll the text so the caret stays inside the lane.
-        let shift = if prefix_w > lane_w - 4.0 {
-            prefix_w - (lane_w - 4.0)
-        } else {
-            0.0
-        };
+        let empty = s.text.is_empty();
+        let shown = if empty { s.hint.as_str() } else { s.text.as_str() };
         unsafe {
             dc.PushAxisAlignedClip(
                 &D2D_RECT_F {
@@ -3692,46 +3683,24 @@ impl IslandRenderer {
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
-            if s.text.is_empty() {
-                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.45));
-                draw_text(
-                    dc,
-                    "Search",
-                    fmt,
-                    D2D_RECT_F {
-                        left: text_left,
-                        top: pill.y,
-                        right: text_left + 2000.0,
-                        bottom: pill.y + pill.h,
-                    },
-                    &self.solid_brush,
-                );
-            } else {
-                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
-                draw_text(
-                    dc,
-                    &s.text,
-                    fmt,
-                    D2D_RECT_F {
-                        left: text_left - shift,
-                        top: pill.y,
-                        right: text_left - shift + 4000.0,
-                        bottom: pill.y + pill.h,
-                    },
-                    &self.solid_brush,
-                );
-            }
-            if s.caret_on {
-                let caret_x = (text_left + prefix_w - shift).clamp(text_left, text_right - 1.0);
-                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.95));
-                let caret = D2D_RECT_F {
-                    left: caret_x,
-                    top: cy - (pill.h * 0.26).min(9.0),
-                    right: caret_x + 1.6,
-                    bottom: cy + (pill.h * 0.26).min(9.0),
-                };
-                dc.FillRectangle(&caret, &self.solid_brush);
-            }
+            self.solid_brush.SetColor(&rgba(
+                tone,
+                tone,
+                tone,
+                if empty { 0.45 } else { 0.96 },
+            ));
+            draw_text(
+                dc,
+                shown,
+                &self.fmt_compact_title,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: pill.y,
+                    right: text_left + 4000.0,
+                    bottom: pill.y + pill.h,
+                },
+                &self.solid_brush,
+            );
             dc.PopAxisAlignedClip();
         }
     }

@@ -70,10 +70,13 @@ pub enum WidgetKind {
     Clock,
     AiQuota,
     FileRelay,
+    /// Not an island widget: it only gives the search bar its own settings tab in the
+    /// sidebar widget list (the island itself never renders a slot for it).
+    SearchBar,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resource,
         Self::Network,
@@ -84,6 +87,7 @@ impl WidgetKind {
         Self::Clock,
         Self::AiQuota,
         Self::FileRelay,
+        Self::SearchBar,
     ];
     pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
         Self::AiQuota,
@@ -114,6 +118,7 @@ impl WidgetKind {
             Self::Clock => 6,
             Self::AiQuota => 7,
             Self::FileRelay => 8,
+            Self::SearchBar => 9,
         }
     }
 
@@ -128,6 +133,7 @@ impl WidgetKind {
             Self::Clock => "时钟计时",
             Self::AiQuota => "Agent 监控",
             Self::FileRelay => "文件中转站",
+            Self::SearchBar => "搜索栏",
         }
     }
 }
@@ -1789,6 +1795,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Clock, Rect::default()),
         (WidgetKind::AiQuota, Rect::default()),
         (WidgetKind::FileRelay, Rect::default()),
+        (WidgetKind::SearchBar, Rect::default()),
     ];
     let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
@@ -1880,6 +1887,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         WidgetKind::Clock => cfg.clock_widget_enabled,
         WidgetKind::AiQuota => cfg.ai_quota_widget_enabled,
         WidgetKind::FileRelay => cfg.file_relay_widget_enabled,
+        WidgetKind::SearchBar => cfg.search_bar_enabled,
     }
 }
 

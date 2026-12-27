@@ -4174,9 +4174,8 @@ impl IslandWindow {
             .flatten();
         self.renderer.search = self.search.as_ref().map(|s| {
             crate::island::renderer::SearchRenderState {
-                text: s.text.clone(),
-                caret: s.caret,
-                caret_on: s.caret_on,
+                text: s.buf.clone(),
+                hint: s.hint(cfg),
             }
         });
         {

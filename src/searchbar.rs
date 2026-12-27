@@ -1,168 +1,163 @@
-//! Search bar state: Ctrl+Space turns the **island pill itself** into a search field
-//! (same pill, no separate window, no size change) — type a query, Enter opens it in the
-//! chosen search engine, Esc (or clicking anywhere else) leaves the mode.
+//! Ctrl+Space search bar: the **island pill itself** becomes a search field.
 //!
-//! Keyword shortcuts work like a browser address bar: `yt cute cat` searches YouTube,
-//! `gh tokio` searches GitHub, and the same keywords also match when typed on an Arabic
-//! keyboard layout (`غف cute cat` = `yt cute cat`).
+//! Ported from the DynamicRust search bar: a plain text buffer (no caret — typing appends,
+//! Backspace pops), keyword shortcuts that are consumed on Space (`yt ` → YouTube), keyword
+//! matching that also works when typed on an Arabic keyboard layout (`غف` = `yt`), Ctrl+A
+//! select-all, Ctrl+V paste, Enter opens the result, Esc leaves the mode.
+//!
+//! Everything arrives as `WM_CHAR` (Enter = `\r`, Esc = `\x1b`, Ctrl+A = `\x01`, Ctrl+V = `\x16`).
 
 use windows::core::w;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SearchShortcut};
 
+/// Where the typed text goes in a URL template.
+pub const QUERY_PLACEHOLDER: &str = "{q}";
 /// Longest query the pill accepts (characters).
 pub const MAX_QUERY_CHARS: usize = 160;
 
-/// Keyword shortcuts consumed when the query starts with `<keyword> `.
-const KEYWORDS: &[(&str, &str)] = &[
-    ("yt", "https://www.youtube.com/results?search_query={}"),
-    ("gh", "https://github.com/search?q={}"),
-    ("w", "https://en.wikipedia.org/w/index.php?search={}"),
-    ("g", "https://www.google.com/search?q={}"),
-    ("b", "https://www.bing.com/search?q={}"),
-    ("ddg", "https://duckduckgo.com/?q={}"),
-];
-
-/// What the pill is showing right now.
-#[derive(Debug, Clone, Default)]
-pub struct SearchState {
-    pub text: String,
-    /// Caret position as a character index into `text`.
-    pub caret: usize,
-    pub caret_on: bool,
-    /// Ctrl+A: the next typed character replaces the whole query.
-    pub select_all: bool,
+/// Host part of a URL: `"https://www.youtube.com/results?..."` → `"youtube.com"`.
+pub fn host_of(url: &str) -> String {
+    let rest = url.trim();
+    let rest = rest.split_once("://").map(|(_, r)| r).unwrap_or(rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
-impl SearchState {
-    pub fn new() -> Self {
-        Self {
-            text: String::new(),
-            caret: 0,
-            caret_on: true,
-            select_all: false,
-        }
-    }
-
-    pub fn caret_chars(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        if ch.is_control() {
-            return;
-        }
-        if self.select_all {
-            self.text.clear();
-            self.caret = 0;
-            self.select_all = false;
-        }
-        if self.caret_chars() >= MAX_QUERY_CHARS {
-            return;
-        }
-        let byte = self
-            .text
-            .char_indices()
-            .nth(self.caret)
-            .map(|(i, _)| i)
-            .unwrap_or(self.text.len());
-        self.text.insert(byte, ch);
-        self.caret += 1;
-        self.caret_on = true;
-    }
-
-    pub fn backspace(&mut self) {
-        if self.select_all {
-            self.text.clear();
-            self.caret = 0;
-            self.select_all = false;
-            return;
-        }
-        if self.caret == 0 {
-            return;
-        }
-        let byte = self
-            .text
-            .char_indices()
-            .nth(self.caret - 1)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        self.text.remove(byte);
-        self.caret -= 1;
-    }
-
-    pub fn delete(&mut self) {
-        if let Some(b) = self.text.char_indices().nth(self.caret).map(|(i, _)| i) {
-            self.text.remove(b);
-        }
-    }
-
-    pub fn move_caret(&mut self, delta: i32) {
-        let n = self.caret_chars() as i32;
-        self.caret = (self.caret as i32 + delta).clamp(0, n) as usize;
-        self.select_all = false;
-        self.caret_on = true;
-    }
-
-    pub fn home(&mut self) {
-        self.caret = 0;
-        self.select_all = false;
-    }
-
-    pub fn end(&mut self) {
-        self.caret = self.caret_chars();
-        self.select_all = false;
+/// Root of a URL: `"https://www.youtube.com/results?..."` → `"https://www.youtube.com"`.
+pub fn root_of(url: &str) -> String {
+    let trimmed = url.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s, r),
+        None => ("https", trimmed),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{scheme}://{authority}")
     }
 }
 
-/// Arabic (101) keyboard layout → the QWERTY key the same finger presses, so a keyword
-/// typed with the Arabic layout still matches (`غف` = `yt`, `شىهةث` = `anime`).
-fn arabic_layout_to_qwerty(c: char) -> char {
+fn split_keyword(query: &str) -> (&str, &str) {
+    let q = query.trim_start();
+    match q.split_once(char::is_whitespace) {
+        Some((k, rest)) => (k, rest.trim()),
+        None => (q, ""),
+    }
+}
+
+/// One Arabic (101) keyboard key → the US-QWERTY key in the same physical position.
+fn layout_char(c: char) -> char {
     match c {
-        'ض' => 'q',
-        'ص' => 'w',
-        'ث' => 'e',
-        'ق' => 'r',
-        'ف' => 't',
-        'غ' => 'y',
-        'ع' => 'u',
-        'ه' => 'i',
-        'خ' => 'o',
-        'ح' => 'p',
-        'ش' => 'a',
-        'س' => 's',
-        'ي' => 'd',
-        'ب' => 'f',
-        'ل' => 'g',
-        'ا' => 'h',
-        'ت' => 'j',
-        'ن' => 'k',
-        'م' => 'l',
-        'ئ' => 'z',
-        'ء' => 'x',
-        'ؤ' => 'c',
-        'ر' => 'v',
-        'ى' => 'n',
-        'ة' => 'm',
-        'و' => ',',
-        'ز' => '.',
-        'ظ' => '/',
-        _ => c,
+        'ض' => 'q', 'ص' => 'w', 'ث' => 'e', 'ق' => 'r', 'ف' => 't', 'غ' => 'y',
+        'ع' => 'u', 'ه' => 'i', 'خ' => 'o', 'ح' => 'p', 'ج' => '[', 'د' => ']',
+        'ش' => 'a', 'س' => 's', 'ي' => 'd', 'ب' => 'f', 'ل' => 'g', 'ا' => 'h',
+        'ت' => 'j', 'ن' => 'k', 'م' => 'l', 'ك' => ';', 'ط' => '\'',
+        'ئ' => 'z', 'ء' => 'x', 'ؤ' => 'c', 'ر' => 'v', 'ى' => 'n', 'ة' => 'm',
+        'و' => ',', 'ز' => '.', 'ظ' => '/', 'ذ' => '`',
+        'أ' => 'h', 'إ' => 'y', 'آ' => 'm',
+        '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4', '٥' => '5',
+        '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9', '٠' => '0',
+        other => other,
     }
 }
 
-/// The keyword a token spells, matching both the Latin and the Arabic layout.
-fn keyword_key(token: &str) -> String {
-    token
-        .chars()
-        .map(|c| arabic_layout_to_qwerty(c.to_ascii_lowercase()))
-        .collect()
+/// Types text as if it were on a US keyboard: Arabic-keyboard letters become the Latin keys
+/// in the same physical position, so a shortcut still matches when typed on an Arabic layout
+/// ("غف" → "yt", "شىهةث" → "anime").
+pub fn layout_to_latin(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        // The b key types the lam-alef ligature.
+        if c == 'ل' && chars.peek() == Some(&'ا') {
+            chars.next();
+            out.push('b');
+            continue;
+        }
+        out.push(layout_char(c));
+    }
+    out
 }
 
-fn percent_encode(query: &str) -> String {
-    crate::config::url_encode_query(query)
+/// True when `typed` is the shortcut keyword `key` — same text (case-insensitive), or the
+/// same physical keys on an Arabic keyboard layout.
+fn key_matches(typed: &str, key: &str) -> bool {
+    let t = typed.trim();
+    let k = key.trim();
+    if t.is_empty() || k.is_empty() {
+        return false;
+    }
+    if t.eq_ignore_ascii_case(k) {
+        return true;
+    }
+    let t_lat = layout_to_latin(t);
+    let k_lat = layout_to_latin(k);
+    !t_lat.is_empty() && t_lat.eq_ignore_ascii_case(&k_lat)
+}
+
+/// Index of the shortcut whose keyword is the first word of `query`.
+pub fn shortcut_index(query: &str, shortcuts: &[SearchShortcut]) -> Option<usize> {
+    let (first, _) = split_keyword(query);
+    if first.is_empty() {
+        return None;
+    }
+    shortcuts.iter().position(|s| key_matches(first, &s.key))
+}
+
+/// The shortcut whose keyword is the first word of `query`, plus the rest of the text.
+pub fn match_shortcut<'a>(
+    query: &'a str,
+    shortcuts: &'a [SearchShortcut],
+) -> Option<(&'a SearchShortcut, &'a str)> {
+    let (first, rest) = split_keyword(query);
+    if first.is_empty() {
+        return None;
+    }
+    shortcuts
+        .iter()
+        .find(|s| key_matches(first, &s.key))
+        .map(|s| (s, rest))
+}
+
+/// URL for a shortcut plus the text typed after its keyword (may be empty).
+///
+/// - no text → the shortcut's own URL as written; a URL with `{q}` falls back to its site
+///   root, so `yt` opens YouTube
+/// - with text → the shortcut's URL with `{q}` replaced by the text
+pub fn resolve_shortcut(sc: &SearchShortcut, text: &str) -> Option<(String, String)> {
+    let raw = sc.url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let text = text.trim();
+    let url = if text.is_empty() {
+        if raw.contains(QUERY_PLACEHOLDER) {
+            root_of(raw)
+        } else {
+            raw.to_string()
+        }
+    } else if raw.contains(QUERY_PLACEHOLDER) {
+        raw.replace(
+            QUERY_PLACEHOLDER,
+            &crate::config::url_encode_query(text),
+        )
+    } else {
+        raw.to_string()
+    };
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let host = host_of(&url);
+    Some((url, host))
 }
 
 /// True when the text looks like a URL or a bare domain (`github.com`, `example.com/x`).
@@ -174,7 +169,6 @@ fn looks_like_url(text: &str) -> bool {
     if t.starts_with("http://") || t.starts_with("https://") {
         return true;
     }
-    // A dot with something on both sides and no spaces — a bare domain.
     match t.split_once('.') {
         Some((head, tail)) => {
             !head.is_empty()
@@ -189,36 +183,35 @@ fn looks_like_url(text: &str) -> bool {
     }
 }
 
-/// Turns what the user typed into the URL Enter should open.
-pub fn resolve_url(cfg: &AppConfig, text: &str) -> Option<String> {
-    let q = text.trim();
+/// What Enter would open right now: `(url, icon host)`. `None` when there is nothing to open.
+pub fn resolve_query(
+    cfg: &AppConfig,
+    buf: &str,
+    active_shortcut: Option<usize>,
+) -> Option<(String, String)> {
+    if let Some(idx) = active_shortcut {
+        if let Some(sc) = cfg.search_shortcuts.get(idx) {
+            return resolve_shortcut(sc, buf);
+        }
+    }
+    if let Some((sc, rest)) = match_shortcut(buf, &cfg.search_shortcuts) {
+        return resolve_shortcut(sc, rest);
+    }
+    let q = buf.trim();
     if q.is_empty() {
         return None;
     }
-    if let Some((token, rest)) = q.split_once(' ') {
-        let key = keyword_key(token);
-        if let Some((_, template)) = KEYWORDS.iter().find(|(name, _)| *name == key) {
-            let rest = rest.trim();
-            let target = if rest.is_empty() {
-                let _ = template;
-                return None;
-            } else if looks_like_url(rest) {
-                rest.to_string()
-            } else {
-                percent_encode(rest)
-            };
-            return Some(template.replace("{}", &target));
-        }
-    }
-    if looks_like_url(q) {
-        let url = if q.starts_with("http://") || q.starts_with("https://") {
+    let url = if looks_like_url(q) {
+        if q.starts_with("http://") || q.starts_with("https://") {
             q.to_string()
         } else {
             format!("https://{q}")
-        };
-        return Some(url);
-    }
-    Some(cfg.search_engine.search_url(q))
+        }
+    } else {
+        cfg.search_engine.search_url(q)
+    };
+    let host = host_of(&url);
+    Some((url, host))
 }
 
 /// Opens a URL in the default browser.
@@ -229,71 +222,259 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Opens the typed query (returns false when there was nothing to open).
-pub fn submit(cfg: &AppConfig, text: &str) -> bool {
-    let Some(url) = resolve_url(cfg, text) else {
+/// Opens what the search field currently holds (false when there is nothing to open).
+pub fn submit(cfg: &AppConfig, buf: &str, active_shortcut: Option<usize>) -> bool {
+    let Some((url, _)) = resolve_query(cfg, buf, active_shortcut) else {
         return false;
     };
     open_url(&url);
     true
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+    fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
+}
+
+/// Plain text on the clipboard (for Ctrl+V).
+fn clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let text = if !handle.is_null() {
+            let max_units = (GlobalSize(handle) / std::mem::size_of::<u16>()).min(4096);
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                None
+            } else {
+                let mut len = 0usize;
+                while len < max_units && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let out = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let _ = GlobalUnlock(handle);
+                Some(out)
+            }
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// What a typed character asked the search field to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchAction {
+    /// Nothing changed.
+    None,
+    /// The field changed — redraw.
+    Changed,
+    /// Enter: open the query.
+    Submit,
+    /// Esc: leave the search mode.
+    Close,
+}
+
+/// The search field's contents.
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
+    pub buf: String,
+    /// Shortcut whose keyword was already consumed by a space (`yt `), so the rest is its text.
+    pub shortcut: Option<usize>,
+    /// Ctrl+A: the next typed key replaces the whole text.
+    pub select_all: bool,
+}
+
+impl SearchState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Handles one typed character — the DynamicRust model: Enter, Esc, Ctrl+A, Ctrl+V and
+    /// Backspace all arrive here as control characters, so no WM_KEYDOWN handling is needed.
+    pub fn on_char(&mut self, ch: char, cfg: &AppConfig) -> SearchAction {
+        match ch {
+            '\r' | '\n' => return SearchAction::Submit,
+            '\x1b' => return SearchAction::Close,
+            '\x01' => {
+                // Ctrl+A: select the whole text (the next key replaces or deletes it).
+                if !self.buf.is_empty() {
+                    self.select_all = true;
+                }
+                return SearchAction::Changed;
+            }
+            '\x08' | '\x7f' => {
+                if self.select_all {
+                    self.buf.clear();
+                    self.select_all = false;
+                } else if self.buf.is_empty() {
+                    // Backspace on an empty field leaves the consumed keyword mode
+                    // (e.g. after "yt "): the bar stays open, back to a plain search.
+                    self.shortcut = None;
+                } else {
+                    self.buf.pop();
+                }
+                return SearchAction::Changed;
+            }
+            '\x16' => {
+                // Ctrl+V: paste the clipboard text.
+                if let Some(text) = clipboard_text() {
+                    let clean: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(MAX_QUERY_CHARS)
+                        .collect();
+                    if !clean.is_empty() {
+                        if self.select_all {
+                            self.buf.clear();
+                            self.select_all = false;
+                        }
+                        self.buf.push_str(&clean);
+                        self.buf.truncate(
+                            self.buf
+                                .char_indices()
+                                .nth(MAX_QUERY_CHARS)
+                                .map(|(i, _)| i)
+                                .unwrap_or(self.buf.len()),
+                        );
+                    }
+                }
+                return SearchAction::Changed;
+            }
+            _ => {}
+        }
+        // Typing "yt" then Space consumes the keyword: the rest of the text is its search.
+        if ch == ' ' && !self.select_all && self.shortcut.is_none() {
+            if let Some(idx) = shortcut_index(&self.buf, &cfg.search_shortcuts) {
+                self.shortcut = Some(idx);
+                self.buf.clear();
+                return SearchAction::Changed;
+            }
+        }
+        if !ch.is_control() && self.buf.chars().count() < MAX_QUERY_CHARS {
+            if self.select_all {
+                self.buf.clear();
+                self.select_all = false;
+            }
+            self.buf.push(ch);
+            return SearchAction::Changed;
+        }
+        SearchAction::None
+    }
+
+    /// Text shown in the pill: the placeholder hint when nothing is typed.
+    pub fn hint<'a>(&self, cfg: &'a AppConfig) -> String {
+        if let Some(idx) = self.shortcut {
+            if let Some(sc) = cfg.search_shortcuts.get(idx) {
+                let host = host_of(&sc.url);
+                return format!("Search {host}");
+            }
+        }
+        "Search".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, SearchEngine};
+    use crate::config::{default_search_shortcuts, AppConfig, SearchEngine};
+
+    fn cfg() -> AppConfig {
+        AppConfig::default()
+    }
 
     #[test]
-    fn typing_edits_around_the_caret() {
+    fn typing_and_backspace_edit_the_buffer() {
+        let c = cfg();
         let mut s = SearchState::new();
-        for c in "cat".chars() {
-            s.insert_char(c);
+        for ch in "cat".chars() {
+            assert_eq!(s.on_char(ch, &c), SearchAction::Changed);
         }
-        assert_eq!(s.text, "cat");
-        s.move_caret(-1);
-        s.insert_char('s');
-        assert_eq!(s.text, "cast");
-        s.backspace();
-        assert_eq!(s.text, "cat");
-        s.delete();
-        assert_eq!(s.text, "ca");
-        s.select_all = true;
-        s.insert_char('d');
-        assert_eq!(s.text, "d");
-        assert_eq!(s.caret, 1);
+        assert_eq!(s.buf, "cat");
+        s.on_char('\x08', &c);
+        assert_eq!(s.buf, "ca");
+        // Ctrl+A then a character replaces everything.
+        assert_eq!(s.on_char('\x01', &c), SearchAction::Changed);
+        s.on_char('d', &c);
+        assert_eq!(s.buf, "d");
+        assert_eq!(s.on_char('\r', &c), SearchAction::Submit);
+        assert_eq!(s.on_char('\x1b', &c), SearchAction::Close);
     }
 
     #[test]
-    fn keywords_work_in_latin_and_arabic_layout() {
-        let cfg = AppConfig::default();
-        let latin = resolve_url(&cfg, "yt cute cat").unwrap();
-        assert_eq!(latin, "https://www.youtube.com/results?search_query=cute+cat");
-        // غف = yt on an Arabic keyboard layout.
-        let arabic = resolve_url(&cfg, "غف cute cat").unwrap();
-        assert_eq!(arabic, latin);
-        // شىهةث = anime — no keyword, so it goes to the selected engine.
-        let anime = resolve_url(&cfg, "شىهةث").unwrap();
-        assert_eq!(anime, cfg.search_engine.search_url("شىهةث"));
+    fn space_consumes_the_keyword_and_the_rest_is_its_search() {
+        let c = cfg();
+        let mut s = SearchState::new();
+        for ch in "yt ".chars() {
+            s.on_char(ch, &c);
+        }
+        assert!(s.shortcut.is_some(), "keyword consumed on Space");
+        assert_eq!(s.buf, "");
+        for ch in "cute cat".chars() {
+            s.on_char(ch, &c);
+        }
+        let (url, host) = resolve_query(&c, &s.buf, s.shortcut).unwrap();
+        assert_eq!(url, "https://www.youtube.com/results?search_query=cute+cat");
+        assert_eq!(host, "youtube.com");
+        // Backspace on the empty buffer leaves the keyword mode.
+        s.buf.clear();
+        s.on_char('\x08', &c);
+        assert!(s.shortcut.is_none());
     }
 
     #[test]
-    fn urls_open_as_typed_and_plain_text_searches() {
-        let cfg = AppConfig::default();
+    fn arabic_layout_keywords_match_too() {
+        let c = cfg();
+        // غف = yt, شىهةث = anime on an Arabic keyboard layout.
+        assert_eq!(shortcut_index("غف", &c.search_shortcuts), Some(0));
+        assert_eq!(shortcut_index("شىهةث", &c.search_shortcuts), None);
+        assert_eq!(layout_to_latin("شىهةث"), "anime");
+        let (url, _) = resolve_query(&c, "yt cute cat", None).unwrap();
+        assert!(url.contains("youtube.com"));
+    }
+
+    #[test]
+    fn bare_keyword_opens_the_site_and_urls_open_as_typed() {
+        let c = cfg();
+        let (url, _) = resolve_query(&c, "yt", None).unwrap();
+        assert_eq!(url, "https://www.youtube.com");
         assert_eq!(
-            resolve_url(&cfg, "https://example.com/a?b=1").as_deref(),
-            Some("https://example.com/a?b=1")
+            resolve_query(&c, "https://example.com/a?b=1", None).unwrap().0,
+            "https://example.com/a?b=1"
         );
         assert_eq!(
-            resolve_url(&cfg, "github.com/rust-lang").as_deref(),
-            Some("https://github.com/rust-lang")
+            resolve_query(&c, "github.com/rust-lang", None).unwrap().0,
+            "https://github.com/rust-lang"
         );
-        assert_eq!(
-            resolve_url(&cfg, "hello world").unwrap(),
-            cfg.search_engine.search_url("hello world")
-        );
-        assert!(resolve_url(&cfg, "   ").is_none());
+        assert!(resolve_query(&c, "   ", None).is_none());
         let mut bing = AppConfig::default();
         bing.search_engine = SearchEngine::Bing;
-        assert!(resolve_url(&bing, "hello").unwrap().contains("bing.com"));
+        assert!(resolve_query(&bing, "hello", None).unwrap().0.contains("bing.com"));
+    }
+
+    #[test]
+    fn user_shortcuts_are_used() {
+        let mut c = cfg();
+        c.search_shortcuts.push(SearchShortcut {
+            key: "qm".to_string(),
+            url: "https://example.org/q/{q}".to_string(),
+        });
+        let (url, host) = resolve_query(&c, "qm hello", None).unwrap();
+        assert_eq!(url, "https://example.org/q/hello");
+        assert_eq!(host, "example.org");
+        assert_eq!(c.search_shortcuts.len(), default_search_shortcuts().len() + 1);
     }
 }

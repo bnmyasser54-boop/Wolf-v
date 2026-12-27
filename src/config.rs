@@ -187,12 +187,41 @@ pub enum ToastSound {
     Mute,
 }
 
+/// A Ctrl+Space search-bar keyword: typing `key` (then optional text) opens `url`.
+/// `{q}` in the URL is replaced by the text typed after the keyword.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchShortcut {
+    pub key: String,
+    pub url: String,
+}
+
+/// The shortcut keywords shipped by default (`yt cute cat` → YouTube search).
+pub fn default_search_shortcuts() -> Vec<SearchShortcut> {
+    [
+        ("yt", "https://www.youtube.com/results?search_query={q}"),
+        ("gh", "https://github.com/search?q={q}"),
+        ("w", "https://en.wikipedia.org/w/index.php?search={q}"),
+        ("g", "https://www.google.com/search?q={q}"),
+        ("b", "https://www.bing.com/search?q={q}"),
+        ("ddg", "https://duckduckgo.com/?q={q}"),
+    ]
+    .iter()
+    .map(|(k, u)| SearchShortcut {
+        key: (*k).to_string(),
+        url: (*u).to_string(),
+    })
+    .collect()
+}
+
 /// Which search engine the Ctrl+Space search bar opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchEngine {
     Google,
     Bing,
     DuckDuckGo,
+    Brave,
+    Yandex,
 }
 
 /// Percent-encodes a query for a URL (`?q=`).
@@ -211,12 +240,24 @@ pub fn url_encode_query(query: &str) -> String {
 }
 
 impl SearchEngine {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Bing => "bing",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Brave => "brave",
+            Self::Yandex => "yandex",
+        }
+    }
+
     pub fn search_url(self, query: &str) -> String {
         let q = url_encode_query(query.trim());
         match self {
             Self::Google => format!("https://www.google.com/search?q={q}"),
             Self::Bing => format!("https://www.bing.com/search?q={q}"),
             Self::DuckDuckGo => format!("https://duckduckgo.com/?q={q}"),
+            Self::Brave => format!("https://search.brave.com/search?q={q}"),
+            Self::Yandex => format!("https://yandex.com/search/?text={q}"),
         }
     }
 }
@@ -394,6 +435,8 @@ pub struct AppConfig {
     pub search_bar_style: SearchBarStyle,
     pub search_bar_x_offset: f32,
     pub search_engine: SearchEngine,
+    /// User-defined keyword shortcuts (typing `yt cats` searches YouTube).
+    pub search_shortcuts: Vec<SearchShortcut>,
     pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
@@ -578,6 +621,7 @@ impl Default for AppConfig {
             search_bar_style: SearchBarStyle::Pill,
             search_bar_x_offset: 0.0,
             search_engine: SearchEngine::Google,
+            search_shortcuts: default_search_shortcuts(),
             widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
@@ -941,6 +985,21 @@ impl AppConfig {
         self.hotkey_toggle_expand = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_expand);
         self.hotkey_search_bar = crate::hotkey::normalize_hotkey_string(&self.hotkey_search_bar);
         self.search_bar_x_offset = self.search_bar_x_offset.clamp(-600.0, 600.0);
+        // Shortcut list: trim, drop empty entries, keep the first of duplicate keywords.
+        let mut seen: Vec<String> = Vec::new();
+        self.search_shortcuts.retain_mut(|sc| {
+            sc.key = sc.key.trim().to_string();
+            sc.url = sc.url.trim().to_string();
+            if sc.key.is_empty() || sc.url.is_empty() {
+                return false;
+            }
+            let low = sc.key.to_lowercase();
+            if seen.contains(&low) {
+                return false;
+            }
+            seen.push(low);
+            true
+        });
         if !self.hotkey_toggle_visible.is_empty()
             && self.hotkey_toggle_visible == self.hotkey_toggle_expand
         {
@@ -986,6 +1045,8 @@ impl AppConfig {
             WidgetKind::Clock => self.clock_widget_enabled,
             WidgetKind::AiQuota => self.ai_quota_widget_enabled,
             WidgetKind::FileRelay => self.file_relay_widget_enabled,
+            // The search bar is not an island widget — it never enters the widget strip.
+            WidgetKind::SearchBar => false,
         }
     }
 
@@ -1000,6 +1061,7 @@ impl AppConfig {
             WidgetKind::Clock => self.clock_widget_enabled = enabled,
             WidgetKind::AiQuota => self.ai_quota_widget_enabled = enabled,
             WidgetKind::FileRelay => self.file_relay_widget_enabled = enabled,
+            WidgetKind::SearchBar => self.search_bar_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {

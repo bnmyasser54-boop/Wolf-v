@@ -214,7 +214,7 @@ impl DropdownKind {
             ],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::SearchBarStyle => &["胶囊", "横条", "宽条"],
-            Self::SearchEngine => &["Google", "Bing", "DuckDuckGo"],
+            Self::SearchEngine => &["Google", "Bing", "DuckDuckGo", "Brave", "Yandex"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
             Self::TargetMonitor => &["跟随主显示器"],
@@ -374,6 +374,8 @@ impl DropdownKind {
                 crate::config::SearchEngine::Google => 0,
                 crate::config::SearchEngine::Bing => 1,
                 crate::config::SearchEngine::DuckDuckGo => 2,
+                crate::config::SearchEngine::Brave => 3,
+                crate::config::SearchEngine::Yandex => 4,
             },
             Self::ToastSound => match cfg.toast_sound {
                 ToastSound::Telegram => 0,
@@ -655,6 +657,8 @@ impl DropdownKind {
                     0 => crate::config::SearchEngine::Google,
                     1 => crate::config::SearchEngine::Bing,
                     2 => crate::config::SearchEngine::DuckDuckGo,
+                    3 => crate::config::SearchEngine::Brave,
+                    4 => crate::config::SearchEngine::Yandex,
                     _ => return false,
                 };
                 if cfg.search_engine != v {
@@ -1551,6 +1555,8 @@ pub enum WeatherInputField {
     CalendarEndTime,
     GameModeProcesses,
     ClockCityQuery,
+    SearchShortcutKey,
+    SearchShortcutUrl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1632,6 +1638,8 @@ pub enum ControlId {
     BtnCalendarCancelComposer,
     BtnCalendarFilter(u8),
     BtnCalendarAddSchedule,
+    BtnSearchShortcutAdd,
+    BtnSearchShortcutRemove(usize),
     BtnCalendarEditSchedule(u64),
     BtnCalendarDeleteSchedule(u64),
     InputWeather(WeatherInputField),
@@ -1797,6 +1805,8 @@ pub struct SettingsWindow {
     clock_city_scroll: usize,
     clock_city_max_scroll: usize,
     clock_city_list_rect: Rect,
+    sc_key_buf: String,
+    sc_url_buf: String,
     cal_title_buf: String,
     cal_date_buf: String,
     cal_time_buf: String,
@@ -1988,6 +1998,8 @@ impl SettingsWindow {
                 clock_city_scroll: 0,
                 clock_city_max_scroll: 0,
                 clock_city_list_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                sc_key_buf: String::new(),
+                sc_url_buf: String::new(),
                 cal_title_buf: String::new(),
                 cal_date_buf: {
                     let (y, m, d, _) = crate::calendar::local_now();
@@ -3229,6 +3241,35 @@ impl SettingsWindow {
                 self.scroll_y = 0.0;
                 SettingsAction::None
             }
+            ControlId::BtnSearchShortcutAdd => {
+                let key = self.sc_key_buf.trim().to_string();
+                let url = self.sc_url_buf.trim().to_string();
+                if key.is_empty() || url.is_empty() {
+                    return SettingsAction::None;
+                }
+                if !cfg
+                    .search_shortcuts
+                    .iter()
+                    .any(|sc| sc.key.eq_ignore_ascii_case(&key))
+                {
+                    cfg.search_shortcuts.push(crate::config::SearchShortcut {
+                        key,
+                        url,
+                    });
+                }
+                self.sc_key_buf.clear();
+                self.sc_url_buf.clear();
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnSearchShortcutRemove(idx) => {
+                if idx < cfg.search_shortcuts.len() {
+                    cfg.search_shortcuts.remove(idx);
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::BtnCalendarAddSchedule => {
                 if self.commit_calendar_composer(cfg) {
                     SettingsAction::ConfigChanged
@@ -3665,6 +3706,7 @@ impl SettingsWindow {
                 WidgetKind::Clock => (SettingsTab::WidgetClock, IconKind::Delay),
                 WidgetKind::AiQuota => (SettingsTab::WidgetAiQuota, IconKind::Sparkles),
                 WidgetKind::FileRelay => (SettingsTab::WidgetFileRelay, IconKind::Folder),
+                WidgetKind::SearchBar => (SettingsTab::Search, IconKind::Search),
             };
             let lifted = self.sidebar.floating == Some(kind) && self.sidebar.lift > 0.0;
             let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: sidebar::ROW_H };
@@ -3866,7 +3908,6 @@ impl SettingsWindow {
                 (SettingsTab::Appearance, IconKind::Palette, "外观与材质"),
                 (SettingsTab::Media, IconKind::Music, "媒体与待机"),
                 (SettingsTab::Layout, IconKind::Layout, "布局与交互"),
-                (SettingsTab::Search, IconKind::Search, "搜索栏"),
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             self.render_search_box(theme);
@@ -5316,9 +5357,17 @@ impl SettingsWindow {
         );
 
         let row_h = 48.0;
+        let sc_row_h = 32.0;
         let view_top = 52.0;
+        let view_bottom = SETTINGS_H_DIP - 8.0;
+        let view_h = view_bottom - view_top;
         let card1_h = row_h * 2.0;
         let card2_h = row_h * 2.0;
+        let card3_h = 48.0 + sc_row_h * cfg.search_shortcuts.len() as f32 + 46.0;
+        let content_total_h =
+            4.0 + card1_h + 10.0 + card2_h + 10.0 + card3_h + 12.0;
+        self.max_scroll_y = (content_total_h - view_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
         let clip_rect = D2D_RECT_F {
             left: cx - 6.0,
@@ -5354,7 +5403,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, r0, IconKind::Search,
             "启用搜索栏",
-            "按热键在屏幕顶部打开搜索栏（默认 Ctrl+Space）",
+            "按热键把灵动岛变成搜索框（默认 Ctrl+Space）",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let tg = Rect {
@@ -5375,7 +5424,7 @@ impl SettingsWindow {
 
         let r1 = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         self.draw_dropdown_row(
-            r1, IconKind::Layout, "外观", "搜索栏的宽度样式：胶囊 / 横条 / 宽条",
+            r1, IconKind::Layout, "外观", "搜索框的宽度：胶囊 / 横条 / 宽条",
             DropdownKind::SearchBarStyle,
             DropdownKind::SearchBarStyle.options()[DropdownKind::SearchBarStyle.selected_index(cfg)],
             Some(ResetField::SearchBarStyle),
@@ -5389,7 +5438,7 @@ impl SettingsWindow {
 
         let r2 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         self.draw_dropdown_row(
-            r2, IconKind::Search, "搜索引擎", "回车后在哪个搜索引擎打开",
+            r2, IconKind::Search, "搜索引擎", "没有关键词时用哪个搜索引擎",
             DropdownKind::SearchEngine,
             DropdownKind::SearchEngine.options()[DropdownKind::SearchEngine.selected_index(cfg)],
             Some(ResetField::SearchEngine),
@@ -5401,7 +5450,7 @@ impl SettingsWindow {
         let r3 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Pointer,
-            "水平位置", "左右移动搜索栏（0 = 屏幕居中）",
+            "水平位置", "左右移动搜索框（0 = 屏幕居中）",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s2 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
@@ -5417,6 +5466,94 @@ impl SettingsWindow {
             &self.fmt_badge,
         );
         self.push_reset_btn_clipped(r3, ResetField::SearchBarOffset, cfg, theme, view_top);
+
+        // Card 3: the shortcut keywords (keyword + space + text → the keyword's URL).
+        let card3 = Rect { x: cx, y: card2.y + card2.h + 10.0, w: cw, h: card3_h };
+        draw_card(&self.dc, card3, theme);
+        let head = Rect { x: card3.x, y: card3.y, w: card3.w, h: 48.0 };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, head, IconKind::Keyboard,
+            "快捷关键词",
+            "输入关键词再按空格：yt cute cat → 在 YouTube 搜索；{q} = 后面的文字",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 0.0,
+        );
+
+        let mut y = card3.y + 48.0;
+        for (i, sc) in cfg.search_shortcuts.iter().enumerate() {
+            let r = Rect { x: card3.x + 12.0, y, w: card3.w - 24.0, h: sc_row_h };
+            draw_text_s(
+                &self.dc,
+                &sc.key,
+                &self.fmt_badge,
+                Rect { x: r.x, y: r.y + 5.0, w: 60.0, h: 22.0 },
+                theme.accent,
+            );
+            draw_text_s(
+                &self.dc,
+                &sc.url,
+                &self.fmt_row_sub,
+                Rect { x: r.x + 66.0, y: r.y + 5.0, w: (r.w - 150.0).max(20.0), h: 22.0 },
+                theme.text_secondary,
+            );
+            let br = Rect { x: r.x + r.w - 72.0, y: r.y + 4.0, w: 72.0, h: 24.0 };
+            push_zone_clipped(&mut self.zones, ControlId::BtnSearchShortcutRemove(i), br);
+            draw_action_button(
+                &self.dc,
+                &mut self.svg,
+                br,
+                IconKind::Close,
+                "删除",
+                false,
+                self.hovered == Some(ControlId::BtnSearchShortcutRemove(i)),
+                theme,
+                &self.fmt_btn,
+            );
+            y += sc_row_h;
+        }
+
+        let add_y = y + 6.0;
+        let key_val = self.sc_key_buf.clone();
+        let url_val = self.sc_url_buf.clone();
+        let key_box = Rect { x: card3.x + 12.0, y: add_y, w: 110.0, h: 28.0 };
+        self.draw_editable_input_box(
+            key_box,
+            WeatherInputField::SearchShortcutKey,
+            &key_val,
+            "yt",
+            false,
+            view_top,
+            theme,
+            theme.pill_bg,
+        );
+        let add_btn = Rect { x: card3.x + card3.w - 12.0 - 78.0, y: add_y, w: 78.0, h: 28.0 };
+        let url_box = Rect {
+            x: key_box.x + key_box.w + 8.0,
+            y: add_y,
+            w: (add_btn.x - 8.0) - (key_box.x + key_box.w + 8.0),
+            h: 28.0,
+        };
+        self.draw_editable_input_box(
+            url_box,
+            WeatherInputField::SearchShortcutUrl,
+            &url_val,
+            "https://example.com/?q={q}",
+            false,
+            view_top,
+            theme,
+            theme.pill_bg,
+        );
+        push_zone_clipped(&mut self.zones, ControlId::BtnSearchShortcutAdd, add_btn);
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            add_btn,
+            IconKind::Check,
+            "添加",
+            true,
+            self.hovered == Some(ControlId::BtnSearchShortcutAdd),
+            theme,
+            &self.fmt_btn,
+        );
 
         unsafe {
             self.dc.PopAxisAlignedClip();
@@ -7051,6 +7188,8 @@ impl SettingsWindow {
             WeatherInputField::CalendarEndTime => self.cal_end_time_buf.clone(),
             WeatherInputField::GameModeProcesses => cfg.game_mode_processes.clone(),
             WeatherInputField::ClockCityQuery => self.clock_city_query_buf.clone(),
+            WeatherInputField::SearchShortcutKey => self.sc_key_buf.clone(),
+            WeatherInputField::SearchShortcutUrl => self.sc_url_buf.clone(),
         }
     }
 
@@ -7066,6 +7205,8 @@ impl SettingsWindow {
             WeatherInputField::CalendarTime | WeatherInputField::CalendarEndTime => (5, false),
             WeatherInputField::GameModeProcesses => (512, true),
             WeatherInputField::ClockCityQuery => (32, false),
+            WeatherInputField::SearchShortcutKey => (24, false),
+            WeatherInputField::SearchShortcutUrl => (512, false),
         }
     }
 
@@ -7110,6 +7251,8 @@ impl SettingsWindow {
                 if c { self.clock_city_scroll = 0; }
                 c
             }
+            WeatherInputField::SearchShortcutKey => f(&mut self.sc_key_buf, &mut caret, &mut anchor),
+            WeatherInputField::SearchShortcutUrl => f(&mut self.sc_url_buf, &mut caret, &mut anchor),
         };
         self.input_caret = caret;
         self.input_anchor = anchor;

@@ -921,55 +921,46 @@ unsafe extern "system" fn island_wndproc(
             match msg {
                 WM_CHAR => {
                     if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        if !ch.is_control() {
-                            if let Some(ref mut st) = app.island.search {
-                                st.insert_char(ch);
+                        let action = app
+                            .island
+                            .search
+                            .as_mut()
+                            .map(|st| st.on_char(ch, &app.cfg))
+                            .unwrap_or(crate::searchbar::SearchAction::None);
+                        match action {
+                            crate::searchbar::SearchAction::Submit => {
+                                let (buf, shortcut) = app
+                                    .island
+                                    .search
+                                    .as_ref()
+                                    .map(|st| (st.buf.clone(), st.shortcut))
+                                    .unwrap_or_default();
+                                if crate::searchbar::submit(&app.cfg, &buf, shortcut) {
+                                    close_search(app);
+                                }
                             }
-                            app.island.mark_dirty();
+                            crate::searchbar::SearchAction::Close => close_search(app),
+                            crate::searchbar::SearchAction::Changed => app.island.mark_dirty(),
+                            crate::searchbar::SearchAction::None => {}
                         }
                     }
                     handled = true;
                     return;
                 }
-                WM_KEYDOWN => {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::{
-                        GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
-                        VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
-                    };
-                    let vk = wparam.0 as u16;
-                    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                    let mut close = false;
-                    let mut submit = false;
-                    if let Some(ref mut st) = app.island.search {
-                        match vk {
-                            v if v == VK_ESCAPE.0 => close = true,
-                            v if v == VK_RETURN.0 => submit = true,
-                            v if v == VK_BACK.0 => st.backspace(),
-                            v if v == VK_DELETE.0 => st.delete(),
-                            v if v == VK_LEFT.0 => st.move_caret(-1),
-                            v if v == VK_RIGHT.0 => st.move_caret(1),
-                            v if v == VK_HOME.0 => st.home(),
-                            v if v == VK_END.0 => st.end(),
-                            v if v == VK_A.0 && ctrl => st.select_all = true,
-                            _ => {}
-                        }
-                    }
-                    if submit {
-                        let query = app
-                            .island
-                            .search
-                            .as_ref()
-                            .map(|s| s.text.clone())
-                            .unwrap_or_default();
-                        if crate::searchbar::submit(&app.cfg, &query) {
-                            close = true;
-                        }
-                    }
-                    if close {
-                        close_search(app);
-                    } else {
-                        app.island.mark_dirty();
-                    }
+                windows::Win32::UI::WindowsAndMessaging::WM_IME_SETCONTEXT => {
+                    // No IME composition UI while the search field has the keyboard — that is
+                    // what used to mix Arabic and English letters together.
+                    custom_result = Some(DefWindowProcW(
+                        hwnd,
+                        msg,
+                        wparam,
+                        LPARAM(lparam.0 & !0xC000_000Fisize),
+                    ));
+                    handled = true;
+                    return;
+                }
+                windows::Win32::UI::WindowsAndMessaging::WM_IME_STARTCOMPOSITION
+                | windows::Win32::UI::WindowsAndMessaging::WM_IME_COMPOSITION => {
                     handled = true;
                     return;
                 }

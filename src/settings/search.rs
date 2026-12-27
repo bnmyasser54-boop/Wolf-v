@@ -511,8 +511,9 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::WidgetFileRelay, "组件排序", "灵动岛组件显示顺序"),
     (SettingsTab::Search, "启用搜索栏", "按热键在屏幕顶部打开搜索栏"),
     (SettingsTab::Search, "搜索栏外观", "胶囊 / 横条 / 宽条"),
-    (SettingsTab::Search, "搜索引擎", "回车后在哪个搜索引擎打开"),
-    (SettingsTab::Search, "搜索栏水平位置", "左右移动搜索栏"),
+    (SettingsTab::Search, "搜索引擎", "没有关键词时用哪个搜索引擎"),
+    (SettingsTab::Search, "搜索栏水平位置", "左右移动搜索框（0 = 屏幕居中）"),
+    (SettingsTab::Search, "快捷关键词", "输入关键词再按空格：yt cute cat → 在 YouTube 搜索"),
 ];
 
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
