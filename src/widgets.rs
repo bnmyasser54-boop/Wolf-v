@@ -11707,7 +11707,11 @@ mod tests {
         let pill = Rect { x: 100.0, y: 10.0, w: 800.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 
-        for (_, r) in hits {
+        for (kind, r) in hits {
+            // The search bar is not an island widget: it never takes a slot.
+            if kind == WidgetKind::SearchBar {
+                continue;
+            }
             assert!(r.w > 20.0);
             assert_eq!(r.y, pill.y);
             assert_eq!(r.h, pill.h);

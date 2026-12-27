@@ -1220,7 +1220,8 @@ mod tests {
                 WidgetKind::Network,
                 WidgetKind::Battery,
                 WidgetKind::FileRelay,
-                WidgetKind::Clipboard
+                WidgetKind::Clipboard,
+                WidgetKind::SearchBar
             ]
         );
         cfg.set_widget_enabled(WidgetKind::Resource, true);
