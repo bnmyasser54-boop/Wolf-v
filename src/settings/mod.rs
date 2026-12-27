@@ -3566,7 +3566,8 @@ impl SettingsWindow {
         results.sort_by_key(|(index, (tab, _, _))| {
             let rank = match tab {
                 SettingsTab::General => 0, SettingsTab::Appearance => 1,
-                SettingsTab::Media => 2, SettingsTab::Layout => 3, SettingsTab::About => 4,
+                SettingsTab::Media => 2, SettingsTab::Layout => 3,
+                SettingsTab::Search => 4, SettingsTab::About => 5,
                 SettingsTab::WidgetResource
                 | SettingsTab::WidgetNetwork
                 | SettingsTab::WidgetWeather

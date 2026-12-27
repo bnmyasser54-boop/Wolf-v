@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext5;
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT,
-    DWRITE_TEXT_ALIGNMENT,
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_PRESENT};
@@ -52,7 +52,7 @@ pub struct SearchBarWindow {
     pub text: String,
     /// Caret position as a character index into `text`.
     pub caret: usize,
-    caret_on: bool,
+    pub caret_on: bool,
     /// Ctrl+A: the next typed character replaces the whole query.
     pub select_all: bool,
     /// Current window width in DIPs (so a style change can re-layout).
@@ -147,8 +147,8 @@ impl SearchBarWindow {
                 select_all: false,
                 width_dip,
                 offset_dip: cfg.search_bar_x_offset,
-                px_w,
-                px_h,
+                px_w: w_px,
+                px_h: h_px,
             })
         }
     }
@@ -164,7 +164,7 @@ impl SearchBarWindow {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(self.hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
             SetTimer(self.hwnd, SEARCHBAR_TIMER_CARET, 500, None);
         }
         self.render(gpu, cfg);
@@ -295,10 +295,14 @@ impl SearchBarWindow {
                 .dwrite_factory
                 .CreateTextLayout(wide, &self.fmt_query, 4096.0, SEARCHBAR_H_DIP)
             {
-                Ok(layout) => layout
-                    .GetMetrics()
-                    .map(|m| m.widthIncludingTrailingWhitespace)
-                    .unwrap_or(0.0),
+                Ok(layout) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        m.widthIncludingTrailingWhitespace
+                    } else {
+                        0.0
+                    }
+                }
                 Err(_) => 0.0,
             }
         })
