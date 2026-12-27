@@ -1564,7 +1564,7 @@ unsafe extern "system" fn searchbar_wndproc(
                 handled = true;
             }
             WM_LBUTTONDOWN => {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetFocus(hwnd);
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
                 handled = true;
             }
             WM_CLOSE => {

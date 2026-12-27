@@ -6,8 +6,6 @@
 //! the horizontal position from `AppConfig::search_bar_x_offset` (drag the slider in
 //! Settings → Search).
 
-use std::time::Instant;
-
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
